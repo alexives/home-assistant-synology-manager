@@ -175,8 +175,14 @@ class SynologyTransport:
         post: bool = False,
         json_values: bool = False,
         raise_on_error: bool = True,
+        idempotent: bool = False,
     ) -> dict[str, Any]:
         """Send one request; on a lost session, log in again and retry once.
+
+        ``idempotent`` marks a request that changes nothing on the NAS (a
+        read): after a timeout or a dropped connection it is sent once more.
+        Without it the error goes to the caller, since DSM may already have
+        done the work (many DSM writes are GETs: task run, package start).
 
         ``version`` pins the API version (default: the highest the NAS
         offers). ``post`` sends a form POST, which DSM write methods need.
@@ -190,7 +196,7 @@ class SynologyTransport:
         except SynologyDSMRequestException as err:
             # A timeout or dropped connection. A read is safe to send again; a
             # write may have reached the NAS, so its caller decides.
-            if post:
+            if not idempotent:
                 raise
             _LOGGER.debug("%s %s: request failed (%s), sending it again", api, method, err)
         return await self._send_logged_in(api, method, encoded, version, post, raise_on_error)
@@ -221,7 +227,7 @@ class SynologyTransport:
         across logins, so an API added later (Container Manager installed
         while Home Assistant runs) would stay unknown until a reload.
         """
-        answer = await self.request("SYNO.API.Info", "query", {"query": "all"})
+        answer = await self.request("SYNO.API.Info", "query", {"query": "all"}, idempotent=True)
         apis = answer.get("data")
         if isinstance(apis, dict) and apis:
             self._syno_api().dsm._apis = apis

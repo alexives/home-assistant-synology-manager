@@ -415,10 +415,10 @@ class SynologyClient:
         Update 4", ...}}``) and does not include the installed version, which
         comes from a separate SYNO.DSM.Info getinfo call (``version_string``).
         """
-        info = await self._api.request("SYNO.Core.Upgrade.Server", "check")
+        info = await self._api.request("SYNO.Core.Upgrade.Server", "check", idempotent=True)
         update = info.get("data", {}).get("update", {})
         available = update.get("available", False)
-        dsm_info = await self._api.request("SYNO.DSM.Info", "getinfo", version=2)
+        dsm_info = await self._api.request("SYNO.DSM.Info", "getinfo", version=2, idempotent=True)
         info_data = dsm_info.get("data", {})
         return DsmUpdateInfo(
             installed_version=info_data.get("version_string", ""),
@@ -456,7 +456,7 @@ class SynologyClient:
 
     async def _installed_packages(self) -> list[dict]:
         """``SYNO.Core.Package`` ``list``: the installed packages."""
-        result = await self._api.request("SYNO.Core.Package", "list")
+        result = await self._api.request("SYNO.Core.Package", "list", idempotent=True)
         packages = result.get("data", {}).get("packages", [])
         return [p for p in packages if isinstance(p, dict)]
 
@@ -516,12 +516,13 @@ class SynologyClient:
             "SYNO.Docker.Container",
             "list",
             {"limit": -1, "offset": 0, "type": "all"},
+            idempotent=True,
         )
         return [c for c in result.get("data", {}).get("containers", []) if isinstance(c, dict)]
 
     async def _list_projects(self) -> dict[str, dict]:
         """``SYNO.Docker.Project`` ``list``: compose projects keyed by id."""
-        result = await self._api.request("SYNO.Docker.Project", "list")
+        result = await self._api.request("SYNO.Docker.Project", "list", idempotent=True)
         data = result.get("data", {})
         return data if isinstance(data, dict) else {}
 
@@ -538,6 +539,7 @@ class SynologyClient:
                 "SYNO.Docker.Image",
                 "list",
                 {"limit": -1, "offset": 0, "show_dsm": False},
+                idempotent=True,
             )
             img_data = images.get("data", {}).get("images", [])
             for img in img_data:
@@ -815,6 +817,7 @@ class SynologyClient:
                 "progress",
                 {"need_download_target": True},
                 version=2,
+                idempotent=True,
             )
             status = progress.get("data", {}).get("status", "")
             if status == "finished":
@@ -935,6 +938,7 @@ class SynologyClient:
             "SYNO.Core.Package.Server",
             "list",
             {"blforcereload": False, "blloadothers": third_party},
+            idempotent=True,
         )
         packages = response.get("data", {}).get("packages", [])
         if not isinstance(packages, list):
@@ -1054,7 +1058,11 @@ class SynologyClient:
         # Step 2: wait for the download to finish.
         for _ in range(120):
             status = await self._api.request(
-                "SYNO.Core.Package.Installation", "status", {"task_id": task_id}, version=1
+                "SYNO.Core.Package.Installation",
+                "status",
+                {"task_id": task_id},
+                version=1,
+                idempotent=True,
             )
             if status.get("data", {}).get("finished"):
                 break
@@ -1073,6 +1081,7 @@ class SynologyClient:
                 "blCheckDep": False,
                 "replacepkgs": {},
             },
+            idempotent=True,
         )
         volume_path = checked.get("data", {}).get("volume_path", "")
 
@@ -1268,6 +1277,7 @@ class SynologyClient:
                     "limit": 100,
                 },
                 version=3,
+                idempotent=True,
             )
             data = result.get("data", {})
             batch = [t for t in data.get("tasks", []) if isinstance(t, dict) and "id" in t]
@@ -1302,7 +1312,11 @@ class SynologyClient:
         """Return the newest run record for a task (best-effort, None on failure)."""
         try:
             history = await self._api.request(
-                "SYNO.Core.TaskScheduler", "get_history_status_list", {"id": task_id}, version=1
+                "SYNO.Core.TaskScheduler",
+                "get_history_status_list",
+                {"id": task_id},
+                version=1,
+                idempotent=True,
             )
         except Exception as err:
             _LOGGER.debug("Task %s run history unavailable: %s", task_id, _err_detail(err))
@@ -1417,7 +1431,11 @@ class SynologyClient:
         for _ in range(300):
             try:
                 status = await self._api.request(
-                    "SYNO.Docker.Image", "pull_status", {"task_id": task_id}, version=1
+                    "SYNO.Docker.Image",
+                    "pull_status",
+                    {"task_id": task_id},
+                    version=1,
+                    idempotent=True,
                 )
                 if status.get("data", {}).get("finished"):
                     return

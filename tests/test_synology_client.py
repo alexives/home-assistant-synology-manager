@@ -1,5 +1,6 @@
 """Tests for the Synology Manager client (NAS operations over the transport)."""
 
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, ClassVar
@@ -197,7 +198,10 @@ class TestDsmUpdate:
             model="DS920+",
             serial="X",
         )
-        assert transport.sent("SYNO.DSM.Info", "getinfo")[0][1] == {"version": 2}
+        assert transport.sent("SYNO.DSM.Info", "getinfo")[0][1] == {
+            "version": 2,
+            "idempotent": True,
+        }
 
     async def test_get_dsm_update_not_available(self):
         client, _ = make_client(
@@ -1277,7 +1281,7 @@ class TestTasks:
         assert tasks[1000].next_run is None  # "bootup"
         params, kwargs = transport.sent("SYNO.Core.TaskScheduler", "list")[0]
         assert params == {"sort_by": "name", "sort_direction": "ASC", "offset": 0, "limit": 100}
-        assert kwargs == {"version": 3}
+        assert kwargs == {"version": 3, "idempotent": True}
 
     async def test_get_tasks_without_history_uses_fallback_zone(self):
         client, _ = self._client(lambda _id: SynologyApiError("SYNO.Core.TaskScheduler", "x", 4800))
@@ -1303,3 +1307,35 @@ class TestTasks:
         params, kwargs = transport.sent("SYNO.Core.TaskScheduler", "run")[0]
         assert json.loads(params["tasks"]) == [{"id": 7, "real_owner": "root"}]
         assert kwargs == {"version": 2}
+
+
+WRITES = [
+    ("run_task", ("1", "admin"), "SYNO.Core.TaskScheduler", "run"),
+    ("start_package", ("Git",), "SYNO.Core.Package.Control", "start"),
+    ("stop_package", ("Git",), "SYNO.Core.Package.Control", "stop"),
+]
+READS = [
+    ("get_tasks", (), "SYNO.Core.TaskScheduler", "list"),
+    ("_installed_packages", (), "SYNO.Core.Package", "list"),
+]
+
+
+@pytest.mark.parametrize(("name", "args", "api", "method"), WRITES)
+async def test_writes_are_not_marked_idempotent(name, args, api, method):
+    """The transport resends only idempotent requests; a write must never be one."""
+    client, transport = make_client({(api, method): ok()})
+    with contextlib.suppress(Exception):
+        await getattr(client, name)(*args)
+    sent = transport.sent(api, method)
+    assert sent
+    assert not any(kwargs.get("idempotent") for _, kwargs in sent)
+
+
+@pytest.mark.parametrize(("name", "args", "api", "method"), READS)
+async def test_poll_reads_are_marked_idempotent(name, args, api, method):
+    client, transport = make_client({(api, method): ok({"tasks": [], "packages": []})})
+    with contextlib.suppress(Exception):
+        await getattr(client, name)(*args)
+    sent = transport.sent(api, method)
+    assert sent
+    assert all(kwargs.get("idempotent") for _, kwargs in sent)

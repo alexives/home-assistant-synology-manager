@@ -132,7 +132,7 @@ async def test_a_failed_read_is_sent_once_more(hass: HomeAssistant):
     """A timeout or reset on a GET: send it again, without logging in."""
     dsm = make_dsm(get=[SynologyDSMRequestException(OSError("reset")), OK])
     transport, syno_api = bind(hass, dsm)
-    assert await transport.request("SYNO.X", "list") == OK
+    assert await transport.request("SYNO.X", "list", idempotent=True) == OK
     assert dsm.get.await_count == 2
     syno_api.async_login.assert_not_awaited()
 
@@ -142,8 +142,18 @@ async def test_a_read_that_fails_twice_raises(hass: HomeAssistant):
     dsm = make_dsm(get=[error, error])
     transport, _ = bind(hass, dsm)
     with pytest.raises(SynologyDSMRequestException):
-        await transport.request("SYNO.X", "list")
+        await transport.request("SYNO.X", "list", idempotent=True)
     assert dsm.get.await_count == 2
+
+
+async def test_a_failed_get_write_is_not_sent_again(hass: HomeAssistant):
+    """Task Run is a GET: a lost answer after DSM started the task must not run it twice."""
+    dsm = make_dsm(get=[SynologyDSMRequestException(TimeoutError()), OK])
+    transport, syno_api = bind(hass, dsm)
+    with pytest.raises(SynologyDSMRequestException):
+        await transport.request("SYNO.Core.TaskScheduler", "run", {"tasks": "[]"}, version=2)
+    dsm.get.assert_awaited_once()
+    syno_api.async_login.assert_not_awaited()
 
 
 async def test_a_failed_write_is_not_sent_again(hass: HomeAssistant):
