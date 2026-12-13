@@ -11,9 +11,7 @@ from custom_components.synology_manager.actions import LOGS_URL, run_action
 
 @pytest.fixture
 def mock_hass():
-    hass = MagicMock()
-    hass.async_add_executor_job = AsyncMock(return_value="result")
-    return hass
+    return MagicMock()
 
 
 class TestRunAction:
@@ -21,13 +19,13 @@ class TestRunAction:
 
     @pytest.mark.asyncio
     async def test_success_passes_through(self, mock_hass):
-        """A successful call returns the executor result untouched."""
-        func = MagicMock()
+        """A successful call returns the client's result untouched."""
+        func = AsyncMock(return_value="result")
 
         result = await run_action(mock_hass, "entry1", "Updating DSM", func, "arg")
 
         assert result == "result"
-        mock_hass.async_add_executor_job.assert_called_once_with(func, "arg")
+        func.assert_awaited_once_with("arg")
 
     @pytest.mark.asyncio
     async def test_failure_raises_homeassistanterror_with_detail(self, mock_hass):
@@ -35,13 +33,14 @@ class TestRunAction:
         err = Exception("")
         err.error_message = "Preserve for other purpose"
         err.error_code = 120
-        mock_hass.async_add_executor_job = AsyncMock(side_effect=err)
 
         with (
             patch("custom_components.synology_manager.actions.persistent_notification") as mock_pn,
             pytest.raises(HomeAssistantError) as exc_info,
         ):
-            await run_action(mock_hass, "entry1", "Updating package HyperBackup", MagicMock())
+            await run_action(
+                mock_hass, "entry1", "Updating package HyperBackup", AsyncMock(side_effect=err)
+            )
 
         msg = str(exc_info.value)
         assert "Updating package HyperBackup failed" in msg
@@ -56,14 +55,18 @@ class TestRunAction:
     @pytest.mark.asyncio
     async def test_failure_logs_full_traceback_at_error(self, mock_hass, caplog):
         """The full traceback must land in the logs the popup points at."""
-        mock_hass.async_add_executor_job = AsyncMock(side_effect=RuntimeError("boom"))
 
         with (
             patch("custom_components.synology_manager.actions.persistent_notification"),
             caplog.at_level(logging.ERROR),
             pytest.raises(HomeAssistantError),
         ):
-            await run_action(mock_hass, "entry1", "Starting project x", MagicMock())
+            await run_action(
+                mock_hass,
+                "entry1",
+                "Starting project x",
+                AsyncMock(side_effect=RuntimeError("boom")),
+            )
 
         record = next(r for r in caplog.records if "Starting project x" in r.message)
         assert record.levelno == logging.ERROR

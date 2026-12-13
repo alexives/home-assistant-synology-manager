@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from functools import partial
 from typing import Any
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .api import SynologyPermissionError
 from .const import DEFAULT_SCAN_INTERVAL_HOURS, DOMAIN
-from .synology_client import SynologyClient, TaskInfo, apply_task_run
+from .synology_client import SynologyClient, TaskInfo, _err_detail, apply_task_run
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,41 +43,67 @@ class SynologyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Set by async_setup_entry once the NAS device is registered.
         self.nas_device_id: str | None = None
         self._task_watches: dict[int, CALLBACK_TYPE] = {}
+        # Set when DSM answers error 105: the synology_dsm account is not an admin.
+        self.permission_denied = False
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from all sources with per-source error isolation."""
+        self.permission_denied = False
         data = await self._fetch_all()
+        self._update_permission_issue()
         if data is None:
             raise UpdateFailed("All data sources failed")
         return data
 
+    def _update_permission_issue(self) -> None:
+        """Raise a repair issue while DSM refuses the account (error 105), clear it after."""
+        if self.config_entry is None:
+            return
+        issue_id = f"not_admin_{self.config_entry.entry_id}"
+        if self.permission_denied:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="not_admin",
+                translation_placeholders={"title": self.config_entry.title},
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
     async def _fetch_source(
         self,
         name: str,
-        fetch: Callable[[], Any],
+        fetch: Callable[[], Awaitable[Any]],
         default: Any,
         failures: list[str],
     ) -> Any:
-        """Fetch one source, reconnecting the shared session and retrying once on failure.
+        """Fetch one source; on failure record it and return ``default``.
 
-        On unrecoverable failure, records the source name in ``failures`` and
-        returns ``default`` so the other sources still update.
+        The transport already logs in again and retries once on a lost
+        session, so a failure here is real; the other sources still update.
         """
         try:
-            return await self.hass.async_add_executor_job(fetch)
-        except Exception:
-            _LOGGER.debug("%s fetch failed, reconnecting session", name, exc_info=True)
-            try:
-                await self.hass.async_add_executor_job(self.client.reconnect)
-                return await self.hass.async_add_executor_job(fetch)
-            except Exception:
-                _LOGGER.warning("Failed to fetch %s after reconnect", name, exc_info=True)
-                failures.append(name)
-                return default
+            return await fetch()
+        except Exception as err:
+            if isinstance(err, SynologyPermissionError):
+                self.permission_denied = True
+            _LOGGER.warning("Failed to fetch %s: %s", name, _err_detail(err), exc_info=True)
+            failures.append(name)
+            return default
 
     async def _fetch_all(self) -> dict[str, Any] | None:
         """Try fetching all sources. Returns None if all fail."""
         failures: list[str] = []
+        if not self.client.has_docker:
+            # The NAS's API table is read once per connection; Container
+            # Manager may have been installed (or finished starting) since.
+            try:
+                await self.client.refresh_available_apis()
+            except Exception as err:  # best effort, the poll goes on
+                _LOGGER.debug("Could not refresh the NAS API table: %s", _err_detail(err))
         sources = (
             ("dsm", self.client.get_dsm_update, None),
             ("packages", self.client.get_packages, []),
@@ -93,14 +121,15 @@ class SynologyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         projects = results["projects"]
         tasks = results["tasks"]
 
-        if len(failures) == len(sources):
-            return None
-
         # Without Container Manager (not installed, or still starting after a
         # reboot) the Docker sources return empty lists; that is not evidence
-        # that any project is gone.
+        # that any project is gone. Nor is it data: with the Synology DSM entry
+        # unloaded every source fails, and the Docker ones only look empty.
         if not self.client.has_docker:
             failures.extend(name for name in ("containers", "projects") if name not in failures)
+
+        if len(failures) == len(sources):
+            return None
 
         project_updates, standalone_containers = self.client.group_container_updates(
             containers, projects
@@ -149,7 +178,7 @@ class SynologyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _schedule_task_check(self, task_id: int, since, delay: timedelta, checks_left: int) -> None:
         async def _check(_now) -> None:
             self._task_watches.pop(task_id, None)
-            run = await self.hass.async_add_executor_job(self.client.get_task_last_run, task_id)
+            run = await self.client.get_task_last_run(task_id)
             task = self.get_task(task_id)
             if task is None:
                 return

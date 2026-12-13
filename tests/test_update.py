@@ -11,6 +11,7 @@ from custom_components.synology_manager.synology_client import (
     DsmUpdateInfo,
     PackageInfo,
     ProjectUpdateInfo,
+    SynologyClient,
     UnmetDependency,
 )
 from custom_components.synology_manager.update import (
@@ -68,7 +69,7 @@ def mock_coordinator():
         ],
         "containers": [],
     }
-    coordinator.client = MagicMock()
+    coordinator.client = MagicMock(spec=SynologyClient)
     coordinator.async_request_refresh = AsyncMock()
     coordinator.config_entry = MagicMock()
     coordinator.config_entry.entry_id = "test_entry_id"
@@ -116,7 +117,6 @@ class TestDSMUpdateEntity:
 
         entity = SynologyDSMUpdateEntity(mock_coordinator)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         with (
             patch("custom_components.synology_manager.actions.persistent_notification"),
@@ -124,9 +124,7 @@ class TestDSMUpdateEntity:
         ):
             await entity.async_install(version=None, backup=None)
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            mock_coordinator.client.upgrade_dsm
-        )
+        mock_coordinator.client.upgrade_dsm.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_install_notifies_about_upgrade_duration(self, mock_coordinator):
@@ -140,7 +138,6 @@ class TestDSMUpdateEntity:
 
         entity = SynologyDSMUpdateEntity(mock_coordinator)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         with (
             patch("custom_components.synology_manager.actions.persistent_notification") as mock_pn,
@@ -161,9 +158,7 @@ class TestDSMUpdateEntity:
 
         entity = SynologyDSMUpdateEntity(mock_coordinator)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock(
-            side_effect=RuntimeError("DSM update download failed")
-        )
+        mock_coordinator.client.upgrade_dsm.side_effect = RuntimeError("DSM update download failed")
 
         with (
             patch("custom_components.synology_manager.actions.persistent_notification") as mock_pn,
@@ -188,7 +183,6 @@ class TestDSMUpdateEntity:
 
         entity = SynologyDSMUpdateEntity(mock_coordinator)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         with (
             patch("custom_components.synology_manager.actions.persistent_notification"),
@@ -253,15 +247,13 @@ class TestPackageUpdateEntity:
         pkg = mock_coordinator.data["packages"][0]
         entity = SynologyPackageUpdateEntity(mock_coordinator, pkg.package_id)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         await entity.async_install(version=None, backup=None)
 
-        calls = entity.hass.async_add_executor_job.call_args_list
-        assert len(calls) == 2
-        assert calls[0].args[0] == mock_coordinator.client.upgrade_package
-        assert calls[0].args[1] == "HyperBackup"
-        assert calls[1].args[0] == mock_coordinator.client.trigger_security_scan
+        client = mock_coordinator.client
+        client.upgrade_package.assert_awaited_once_with("HyperBackup")
+        client.trigger_security_scan.assert_awaited_once_with()
+        assert [c[0] for c in client.mock_calls] == ["upgrade_package", "trigger_security_scan"]
 
     @pytest.mark.asyncio
     async def test_install_succeeds_even_if_security_scan_fails(self, mock_coordinator, caplog):
@@ -272,12 +264,9 @@ class TestPackageUpdateEntity:
         entity = SynologyPackageUpdateEntity(mock_coordinator, pkg.package_id)
         entity.hass = MagicMock()
 
-        async def _executor(func, *args):
-            if func == mock_coordinator.client.trigger_security_scan:
-                raise RuntimeError("Security scan start failed: DSM error 119")
-            return None
-
-        entity.hass.async_add_executor_job = AsyncMock(side_effect=_executor)
+        mock_coordinator.client.trigger_security_scan.side_effect = RuntimeError(
+            "Security scan start failed: DSM error 119"
+        )
 
         with caplog.at_level(logging.WARNING):
             await entity.async_install(version=None, backup=None)  # must not raise
@@ -294,8 +283,8 @@ class TestPackageUpdateEntity:
         pkg = mock_coordinator.data["packages"][0]
         entity = SynologyPackageUpdateEntity(mock_coordinator, pkg.package_id)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock(
-            side_effect=RuntimeError("Package HyperBackup install failed: DSM error 120")
+        mock_coordinator.client.upgrade_package.side_effect = RuntimeError(
+            "Package HyperBackup install failed: DSM error 120"
         )
 
         with (
@@ -441,14 +430,11 @@ class TestContainerUpdateEntity:
         """Test triggering container update."""
         entity = SynologyContainerUpdateEntity(mock_coordinator, "homeassistant")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         await entity.async_install(version=None, backup=None)
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            mock_coordinator.client.update_container,
-            "homeassistant",
-            "ghcr.io/home-assistant/home-assistant:2024.1",
+        mock_coordinator.client.update_container.assert_awaited_once_with(
+            "homeassistant", "ghcr.io/home-assistant/home-assistant:2024.1"
         )
 
     def test_unique_id_uses_container_name(self, mock_coordinator):
@@ -469,11 +455,10 @@ class TestContainerUpdateEntity:
         """Test that install does nothing if container is gone."""
         entity = SynologyContainerUpdateEntity(mock_coordinator, "deleted-container")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         await entity.async_install(version=None, backup=None)
 
-        entity.hass.async_add_executor_job.assert_not_called()
+        assert not [c for c in entity.coordinator.client.mock_calls if not c[0].startswith("_")]
 
 
 class TestProjectUpdateEntity:
@@ -564,14 +549,11 @@ class TestProjectUpdateEntity:
     async def test_install_calls_update_project(self, project_coordinator):
         entity = SynologyProjectUpdateEntity(project_coordinator, "rallly")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         await entity.async_install(version=None, backup=None)
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            project_coordinator.client.update_project,
-            "uuid-rallly-002",
-            ["lukevella/rallly:3.12.1", "postgres:14.2"],
+        project_coordinator.client.update_project.assert_awaited_once_with(
+            "uuid-rallly-002", ["lukevella/rallly:3.12.1", "postgres:14.2"]
         )
 
     def test_managed_project_supports_install(self, project_coordinator):
@@ -585,7 +567,6 @@ class TestProjectUpdateEntity:
         project_coordinator.data["project_updates"][0].project_id = None
         entity = SynologyProjectUpdateEntity(project_coordinator, "rallly")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         assert entity.supported_features == UpdateEntityFeature.RELEASE_NOTES
         assert entity.release_summary == UNMANAGED_PROJECT_NOTICE
@@ -595,7 +576,7 @@ class TestProjectUpdateEntity:
 
         with pytest.raises(HomeAssistantError, match="does not manage this project"):
             await entity.async_install(version=None, backup=None)
-        entity.hass.async_add_executor_job.assert_not_called()
+        assert not [c for c in entity.coordinator.client.mock_calls if not c[0].startswith("_")]
 
     @pytest.mark.asyncio
     async def test_install_raises_when_project_gone(self, project_coordinator):

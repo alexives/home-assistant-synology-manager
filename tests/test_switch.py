@@ -8,7 +8,11 @@ from custom_components.synology_manager.switch import (
     SynologyPackageSwitchEntity,
     SynologyProjectSwitchEntity,
 )
-from custom_components.synology_manager.synology_client import PackageInfo, ProjectInfo
+from custom_components.synology_manager.synology_client import (
+    PackageInfo,
+    ProjectInfo,
+    SynologyClient,
+)
 
 
 @pytest.fixture
@@ -51,7 +55,7 @@ def mock_coordinator():
             ),
         ],
     }
-    coordinator.client = MagicMock()
+    coordinator.client = MagicMock(spec=SynologyClient)
     coordinator.async_request_refresh = AsyncMock()
     coordinator.config_entry = MagicMock()
     coordinator.config_entry.entry_id = "test_entry_id"
@@ -96,14 +100,11 @@ class TestPackageSwitchEntity:
     async def test_turn_on(self, mock_coordinator):
         entity = SynologyPackageSwitchEntity(mock_coordinator, "HyperBackup")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
         entity.async_write_ha_state = MagicMock()
 
         await entity.async_turn_on()
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            mock_coordinator.client.start_package, "HyperBackup"
-        )
+        mock_coordinator.client.start_package.assert_awaited_once_with("HyperBackup")
         mock_coordinator.async_request_refresh.assert_awaited_once()
         assert entity._optimistic_state is None
 
@@ -111,21 +112,18 @@ class TestPackageSwitchEntity:
     async def test_turn_off(self, mock_coordinator):
         entity = SynologyPackageSwitchEntity(mock_coordinator, "ContainerManager")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
         entity.async_write_ha_state = MagicMock()
 
         await entity.async_turn_off()
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            mock_coordinator.client.stop_package, "ContainerManager"
-        )
+        mock_coordinator.client.stop_package.assert_awaited_once_with("ContainerManager")
         assert entity._optimistic_state is None
 
     @pytest.mark.asyncio
     async def test_optimistic_state_cleared_on_error(self, mock_coordinator):
         entity = SynologyPackageSwitchEntity(mock_coordinator, "HyperBackup")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock(side_effect=Exception("API error"))
+        mock_coordinator.client.start_package.side_effect = Exception("API error")
         entity.async_write_ha_state = MagicMock()
 
         with pytest.raises(Exception, match="API error"):
@@ -167,34 +165,28 @@ class TestProjectSwitchEntity:
     async def test_turn_on_calls_start_project(self, mock_coordinator):
         entity = SynologyProjectSwitchEntity(mock_coordinator, "def-456-uuid")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
         entity.async_write_ha_state = MagicMock()
 
         await entity.async_turn_on()
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            mock_coordinator.client.start_project, "def-456-uuid"
-        )
+        mock_coordinator.client.start_project.assert_awaited_once_with("def-456-uuid")
         mock_coordinator.async_request_refresh.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_turn_off_calls_stop_project(self, mock_coordinator):
         entity = SynologyProjectSwitchEntity(mock_coordinator, "abc-123-uuid")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
         entity.async_write_ha_state = MagicMock()
 
         await entity.async_turn_off()
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            mock_coordinator.client.stop_project, "abc-123-uuid"
-        )
+        mock_coordinator.client.stop_project.assert_awaited_once_with("abc-123-uuid")
 
     @pytest.mark.asyncio
     async def test_optimistic_state_cleared_on_error(self, mock_coordinator):
         entity = SynologyProjectSwitchEntity(mock_coordinator, "abc-123-uuid")
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock(side_effect=Exception("1202"))
+        mock_coordinator.client.stop_project.side_effect = Exception("1202")
         entity.async_write_ha_state = MagicMock()
 
         with pytest.raises(Exception, match="1202"):
