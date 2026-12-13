@@ -22,6 +22,7 @@ from synology_dsm.exceptions import (
     SynologyDSMAPIErrorException,
     SynologyDSMException,
     SynologyDSMNotLoggedInException,
+    SynologyDSMRequestException,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -185,6 +186,26 @@ class SynologyTransport:
         """
         encoded = encode_params(params or {}, json_values=json_values)
         try:
+            return await self._send_logged_in(api, method, encoded, version, post, raise_on_error)
+        except SynologyDSMRequestException as err:
+            # A timeout or dropped connection. A read is safe to send again; a
+            # write may have reached the NAS, so its caller decides.
+            if post:
+                raise
+            _LOGGER.debug("%s %s: request failed (%s), sending it again", api, method, err)
+        return await self._send_logged_in(api, method, encoded, version, post, raise_on_error)
+
+    async def _send_logged_in(
+        self,
+        api: str,
+        method: str,
+        encoded: dict[str, str],
+        version: int | None,
+        post: bool,
+        raise_on_error: bool,
+    ) -> dict[str, Any]:
+        """Send; on a lost session, log in again and send once more."""
+        try:
             return await self._send(api, method, encoded, version, post, raise_on_error)
         except Exception as err:
             if not _is_session_error(err):
@@ -192,6 +213,18 @@ class SynologyTransport:
             _LOGGER.debug("%s %s: session lost (%s), logging in again", api, method, err)
         await self._login()
         return await self._send(api, method, encoded, version, post, raise_on_error)
+
+    async def refresh_apis(self) -> None:
+        """Read the NAS's API table again.
+
+        py-synologydsm-api reads it once per connection and keeps it, also
+        across logins, so an API added later (Container Manager installed
+        while Home Assistant runs) would stay unknown until a reload.
+        """
+        answer = await self.request("SYNO.API.Info", "query", {"query": "all"})
+        apis = answer.get("data")
+        if isinstance(apis, dict) and apis:
+            self._syno_api().dsm._apis = apis
 
     async def compound(
         self, requests: list[dict[str, Any]], *, sequential: bool = False

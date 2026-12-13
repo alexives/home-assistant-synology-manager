@@ -60,3 +60,25 @@ async def test_fix_flow_aborts_without_a_loaded_dsm_entry(hass: HomeAssistant, d
 
     assert result["type"] == "abort"
     assert result["reason"] == "no_synology_dsm"
+
+
+async def test_fix_flow_leaves_out_a_dsm_entry_another_entry_uses(
+    hass: HomeAssistant, dsm_entry
+) -> None:
+    """Binding two Synology Manager entries to one NAS would duplicate its devices."""
+    MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        unique_id=dsm_entry.unique_id,
+        data={CONF_DSM_ENTRY_ID: dsm_entry.entry_id, CONF_NAME_PREFIX: "Synology"},
+    ).add_to_hass(hass)
+    entry = unbound_entry(hass)
+    flow = await async_create_fix_flow(
+        hass, f"bind_dsm_{entry.entry_id}", {"entry_id": entry.entry_id}
+    )
+    flow.hass = hass
+
+    result = await flow.async_step_init()
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "all_bound"

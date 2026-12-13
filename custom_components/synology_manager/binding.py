@@ -45,10 +45,17 @@ def find_dsm_entry(
     host: str | None = None,
     macs: list[str] | None = None,
     loaded_only: bool = False,
+    exclude: set[str] | None = None,
 ) -> ConfigEntry | None:
-    """The Synology DSM entry for a NAS, matched by host or by one of its MAC addresses."""
+    """The Synology DSM entry for a NAS, matched by host or by one of its MAC addresses.
+
+    ``exclude`` skips Synology DSM entries by id (those another Synology
+    Manager entry already uses).
+    """
     wanted_macs = {normalize_mac(mac) for mac in macs or [] if mac}
     for entry in dsm_entries(hass, loaded_only=loaded_only):
+        if exclude and entry.entry_id in exclude:
+            continue
         if host and _host(entry.data.get(CONF_HOST)) == _host(host):
             return entry
         entry_macs = {normalize_mac(str(mac)) for mac in entry.data.get("mac") or []}
@@ -58,12 +65,15 @@ def find_dsm_entry(
 
 
 @callback
-def bound_dsm_entry_ids(hass: HomeAssistant) -> set[str]:
-    """Synology DSM entries that a Synology Manager entry already uses."""
+def bound_dsm_entry_ids(hass: HomeAssistant, *, except_entry_id: str | None = None) -> set[str]:
+    """Synology DSM entries that a Synology Manager entry already uses.
+
+    ``except_entry_id`` leaves out that Synology Manager entry's own binding.
+    """
     return {
         entry.data[CONF_DSM_ENTRY_ID]
         for entry in hass.config_entries.async_entries(DOMAIN)
-        if entry.data.get(CONF_DSM_ENTRY_ID)
+        if entry.data.get(CONF_DSM_ENTRY_ID) and entry.entry_id != except_entry_id
     }
 
 

@@ -186,3 +186,27 @@ async def test_removed_dsm_entry_gets_fixable_repair(hass: HomeAssistant, dsm_en
 
     assert entry.state is ConfigEntryState.SETUP_ERROR
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"bind_dsm_{entry.entry_id}").is_fixable
+
+
+async def test_unbound_entry_does_not_take_a_dsm_entry_another_entry_uses(
+    hass: HomeAssistant, dsm_entry
+) -> None:
+    MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        unique_id=dsm_entry.unique_id,
+        data={CONF_DSM_ENTRY_ID: dsm_entry.entry_id, CONF_NAME_PREFIX: "Synology"},
+    ).add_to_hass(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        data={CONF_DSM_ENTRY_ID: None, "host": "192.168.1.100", CONF_NAME_PREFIX: "Old"},
+    )
+    entry.add_to_hass(hass)
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.data[CONF_DSM_ENTRY_ID] is None
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"bind_dsm_{entry.entry_id}")

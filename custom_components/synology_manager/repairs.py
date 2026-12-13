@@ -9,7 +9,7 @@ from homeassistant.components.repairs import RepairsFlow
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult
 
-from .binding import ISSUE_BIND_DSM, bind_entry, dsm_entries
+from .binding import ISSUE_BIND_DSM, bind_entry, bound_dsm_entry_ids, dsm_entries
 from .config_flow import dsm_entry_selector
 from .const import CONF_DSM_ENTRY_ID
 
@@ -24,9 +24,15 @@ class BindDsmRepairFlow(RepairsFlow):
         entry = self.hass.config_entries.async_get_entry(self._entry_id)
         if entry is None:
             return self.async_abort(reason="entry_removed")
-        choices = {e.entry_id: e for e in dsm_entries(self.hass, loaded_only=True)}
-        if not choices:
+        loaded = dsm_entries(self.hass, loaded_only=True)
+        if not loaded:
             return self.async_abort(reason="no_synology_dsm")
+        # A Synology DSM entry another Synology Manager entry uses would give
+        # both the same unique id, devices and entities.
+        taken = bound_dsm_entry_ids(self.hass, except_entry_id=entry.entry_id)
+        choices = {e.entry_id: e for e in loaded if e.entry_id not in taken}
+        if not choices:
+            return self.async_abort(reason="all_bound")
 
         if user_input is not None:
             bind_entry(self.hass, entry, choices[user_input[CONF_DSM_ENTRY_ID]])

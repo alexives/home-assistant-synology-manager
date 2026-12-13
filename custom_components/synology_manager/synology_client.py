@@ -16,6 +16,10 @@ from .api import SynologyApiError, SynologyConnectionError, SynologyTransport
 
 _LOGGER = logging.getLogger(__name__)
 
+# How long the installed version may take to reach the target after the
+# install/upgrade request (or its timeout).
+INSTALL_CONFIRM_SECONDS = 600
+
 __all__ = ["SynologyApiError", "SynologyClient", "SynologyConnectionError"]
 
 # Task Scheduler times ("2026-11-15 00:50") are NAS-local with no zone.
@@ -398,6 +402,10 @@ class SynologyClient:
     def has_docker(self) -> bool:
         """True when the NAS offers the Container Manager API."""
         return "SYNO.Docker.Container" in self._api.available_apis
+
+    async def refresh_available_apis(self) -> None:
+        """Read the NAS's API table again (e.g. after Container Manager was installed)."""
+        await self._api.refresh_apis()
 
     async def get_dsm_update(self) -> DsmUpdateInfo:
         """Check for DSM firmware updates.
@@ -1075,8 +1083,10 @@ class SynologyClient:
         else:
             await self._quick_apply(package_id, method, volume_path, is_syno, beta)
 
-        # Step 5: confirm the installed version reaches the target.
-        for _ in range(120):
+        # Step 5: confirm the installed version reaches the target. The apply
+        # request can end at the 60 s request timeout while DSM keeps going;
+        # this covers the 10 minutes 0.7 waited on that request.
+        for _ in range(INSTALL_CONFIRM_SECONDS // 2):
             for pkg in await self._installed_packages():
                 if pkg.get("id") == package_id and pkg.get("version") == target_ver:
                     return

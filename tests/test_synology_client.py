@@ -33,6 +33,7 @@ class FakeTransport:
         self.configuration_url = "https://nas.local:5001"
         self.request = AsyncMock(side_effect=self._route)
         self.compound = AsyncMock(side_effect=self._compound)
+        self.refresh_apis = AsyncMock()
 
     async def _compound(self, requests, *, sequential=False):
         """Like SynologyTransport.compound(), minus the session retry (tested there)."""
@@ -944,6 +945,18 @@ class TestPackageUpgradeDependencies:
         )
         with pytest.raises(RuntimeError, match=r"Node\.js_v22 install did not complete"):
             await client.upgrade_package("Contacts")
+
+    async def test_install_confirmation_waits_ten_minutes(self, no_sleep):
+        """The apply request can time out at 60 s while DSM installs; 0.7 waited 10 min."""
+        client, _ = upgrade_client(
+            [CONTACTS, NODEJS],
+            [{"id": "Contacts", "version": "1.0.11-20661"}],
+            installation={"check": CHECK_MISSING_NODE},
+        )
+        with pytest.raises(RuntimeError, match="did not complete"):
+            await client.upgrade_package("Contacts")
+        confirm_wait = sum(c.args[0] for c in no_sleep.await_args_list if c.args == (2,))
+        assert confirm_wait >= 600
 
     async def test_missing_dependency_not_installable_raises(self):
         client, _ = upgrade_client(

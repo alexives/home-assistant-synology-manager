@@ -21,7 +21,13 @@ NETWORK_MODULES = {"requests", "aiohttp", "httpx", "urllib3", "synology_api"}
 SESSION_ATTRIBUTES = {"dsm", "async_login", "_syno_token", "_session_id"}
 SESSION_NAMES = {"async_get_clientsession", "async_create_clientsession"}
 # What the client may use of its transport.
-TRANSPORT_ATTRIBUTES = {"request", "compound", "available_apis", "configuration_url"}
+TRANSPORT_ATTRIBUTES = {
+    "request",
+    "compound",
+    "refresh_apis",
+    "available_apis",
+    "configuration_url",
+}
 
 
 def _tree(path: pathlib.Path) -> ast.Module:

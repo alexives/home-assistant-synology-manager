@@ -151,3 +151,41 @@ async def test_coordinator_all_fail_raises(hass: HomeAssistant, mock_client) -> 
     coordinator = SynologyManagerCoordinator(hass, mock_client, "Test Nas")
     await coordinator.async_refresh()
     assert isinstance(coordinator.last_exception, UpdateFailed)
+
+
+async def test_all_fail_raises_without_container_manager(hass: HomeAssistant, mock_client) -> None:
+    """Synology DSM entry unloaded: the Docker sources look empty, but that is no data."""
+    mock_client.has_docker = False
+    mock_client.get_dsm_update.side_effect = Exception("not loaded")
+    mock_client.get_packages.side_effect = Exception("not loaded")
+    mock_client.get_containers.return_value = []
+    mock_client.get_projects.return_value = []
+    mock_client.get_tasks.side_effect = Exception("not loaded")
+
+    coordinator = SynologyManagerCoordinator(hass, mock_client, "Test Nas")
+    await coordinator.async_refresh()
+
+    assert isinstance(coordinator.last_exception, UpdateFailed)
+
+
+async def test_api_table_refreshed_while_container_manager_is_missing(
+    hass: HomeAssistant, mock_client
+) -> None:
+    """Container Manager installed while HA runs: the next poll finds it."""
+    mock_client.has_docker = False
+    mock_client.refresh_available_apis.side_effect = Exception("busy")
+
+    coordinator = SynologyManagerCoordinator(hass, mock_client, "Test Nas")
+    await coordinator.async_refresh()
+
+    mock_client.refresh_available_apis.assert_awaited_once()
+    assert coordinator.last_update_success
+
+
+async def test_api_table_not_refreshed_when_container_manager_is_known(
+    hass: HomeAssistant, mock_client
+) -> None:
+    coordinator = SynologyManagerCoordinator(hass, mock_client, "Test Nas")
+    await coordinator.async_refresh()
+
+    mock_client.refresh_available_apis.assert_not_awaited()

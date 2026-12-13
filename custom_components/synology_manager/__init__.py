@@ -98,7 +98,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: SynologyManagerConfigEnt
     """
     dsm_entry = hass.config_entries.async_get_entry(entry.data.get(CONF_DSM_ENTRY_ID) or "")
     host = entry.data.get(CONF_HOST)
-    if dsm_entry is None and host and (dsm_entry := find_dsm_entry(hass, host=host)):
+    if (
+        dsm_entry is None
+        and host
+        and (
+            dsm_entry := find_dsm_entry(
+                hass, host=host, exclude=bound_dsm_entry_ids(hass, except_entry_id=entry.entry_id)
+            )
+        )
+    ):
         bind_entry(hass, entry, dsm_entry)
     if dsm_entry is None:
         create_bind_issue(hass, entry)
@@ -167,7 +175,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if CONF_NAME_PREFIX in entry.data:
             data[CONF_NAME_PREFIX] = entry.data[CONF_NAME_PREFIX]
         hass.config_entries.async_update_entry(entry, data=data, version=2)
-        if dsm_entry := find_dsm_entry(hass, host=host):
+        if dsm_entry := find_dsm_entry(
+            hass, host=host, exclude=bound_dsm_entry_ids(hass, except_entry_id=entry.entry_id)
+        ):
             bind_entry(hass, entry, dsm_entry)
             _LOGGER.info("Migrated %s to the Synology DSM entry %s", entry.title, dsm_entry.title)
         else:

@@ -50,7 +50,8 @@
         },
         "abort": {
           "no_synology_dsm": "No Synology DSM entry is loaded. Set up the Synology DSM integration for your NAS, then select Fix again.",
-          "entry_removed": "This Synology Manager entry was removed."
+          "entry_removed": "This Synology Manager entry was removed.",
+          "all_bound": "Every configured Synology DSM integration already has a Synology Manager entry. Remove the duplicate Synology Manager entry, or set up the Synology DSM integration for this NAS."
         }
       }
     },

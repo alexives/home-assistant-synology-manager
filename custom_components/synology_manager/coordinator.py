@@ -97,6 +97,13 @@ class SynologyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _fetch_all(self) -> dict[str, Any] | None:
         """Try fetching all sources. Returns None if all fail."""
         failures: list[str] = []
+        if not self.client.has_docker:
+            # The NAS's API table is read once per connection; Container
+            # Manager may have been installed (or finished starting) since.
+            try:
+                await self.client.refresh_available_apis()
+            except Exception as err:  # best effort, the poll goes on
+                _LOGGER.debug("Could not refresh the NAS API table: %s", _err_detail(err))
         sources = (
             ("dsm", self.client.get_dsm_update, None),
             ("packages", self.client.get_packages, []),
@@ -114,14 +121,15 @@ class SynologyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         projects = results["projects"]
         tasks = results["tasks"]
 
-        if len(failures) == len(sources):
-            return None
-
         # Without Container Manager (not installed, or still starting after a
         # reboot) the Docker sources return empty lists; that is not evidence
-        # that any project is gone.
+        # that any project is gone. Nor is it data: with the Synology DSM entry
+        # unloaded every source fails, and the Docker ones only look empty.
         if not self.client.has_docker:
             failures.extend(name for name in ("containers", "projects") if name not in failures)
+
+        if len(failures) == len(sources):
+            return None
 
         project_updates, standalone_containers = self.client.group_container_updates(
             containers, projects

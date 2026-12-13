@@ -128,12 +128,55 @@ async def test_other_errors_are_not_retried(hass: HomeAssistant):
     assert dsm.get.await_count == 1
 
 
-async def test_connection_failures_are_not_retried(hass: HomeAssistant):
-    dsm = make_dsm(get=[SynologyDSMRequestException(OSError("reset"))])
+async def test_a_failed_read_is_sent_once_more(hass: HomeAssistant):
+    """A timeout or reset on a GET: send it again, without logging in."""
+    dsm = make_dsm(get=[SynologyDSMRequestException(OSError("reset")), OK])
     transport, syno_api = bind(hass, dsm)
+    assert await transport.request("SYNO.X", "list") == OK
+    assert dsm.get.await_count == 2
+    syno_api.async_login.assert_not_awaited()
+
+
+async def test_a_read_that_fails_twice_raises(hass: HomeAssistant):
+    error = SynologyDSMRequestException(OSError("reset"))
+    dsm = make_dsm(get=[error, error])
+    transport, _ = bind(hass, dsm)
     with pytest.raises(SynologyDSMRequestException):
         await transport.request("SYNO.X", "list")
+    assert dsm.get.await_count == 2
+
+
+async def test_a_failed_write_is_not_sent_again(hass: HomeAssistant):
+    """A write may have reached the NAS before the connection failed."""
+    dsm = make_dsm(post=[SynologyDSMRequestException(OSError("reset")), OK])
+    transport, syno_api = bind(hass, dsm)
+    with pytest.raises(SynologyDSMRequestException):
+        await transport.request("SYNO.X", "start", post=True)
+    dsm.post.assert_awaited_once()
     syno_api.async_login.assert_not_awaited()
+
+
+async def test_refresh_apis_reads_the_api_table_again(hass: HomeAssistant):
+    table = {"SYNO.API.Auth": {"maxVersion": 7}, "SYNO.Docker.Container": {"maxVersion": 1}}
+    dsm = make_dsm(get={"success": True, "data": table})
+    dsm.apis = {"SYNO.API.Auth": {"maxVersion": 7}}
+    dsm._apis = dsm.apis
+    transport, _ = bind(hass, dsm)
+
+    await transport.refresh_apis()
+
+    assert dsm.get.await_args.args[:2] == ("SYNO.API.Info", "query")
+    assert dsm._apis == table
+
+
+async def test_refresh_apis_keeps_the_table_on_an_empty_answer(hass: HomeAssistant):
+    dsm = make_dsm(get={"success": True, "data": {}})
+    dsm._apis = {"SYNO.API.Auth": {}}
+    transport, _ = bind(hass, dsm)
+
+    await transport.refresh_apis()
+
+    assert dsm._apis == {"SYNO.API.Auth": {}}
 
 
 async def test_permission_denied_has_its_own_error(hass: HomeAssistant):
