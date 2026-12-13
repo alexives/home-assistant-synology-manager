@@ -1,6 +1,7 @@
 """Structural guard: every NAS request goes through api.py's transport.
 
-The reconnect-and-retry logic lives only in ``SynologyTransport.request()``.
+The reconnect-and-retry logic lives only in ``SynologyTransport`` (``read()``,
+``write()``, ``compound()``).
 It was once added method by method, and methods without it (package
 start/stop) failed for hours after each lost session. These tests fail when
 code reaches the NAS any other way.
@@ -22,7 +23,8 @@ SESSION_ATTRIBUTES = {"dsm", "async_login", "_syno_token", "_session_id"}
 SESSION_NAMES = {"async_get_clientsession", "async_create_clientsession"}
 # What the client may use of its transport.
 TRANSPORT_ATTRIBUTES = {
-    "request",
+    "read",
+    "write",
     "compound",
     "refresh_apis",
     "available_apis",
@@ -65,12 +67,12 @@ def test_no_session_access_outside_transport(path):
             continue
         assert not bad, (
             f"{path.name}:{node.lineno} uses {name}; send NAS requests through "
-            "SynologyTransport.request()"
+            "SynologyTransport.read()/write()"
         )
 
 
 def test_client_uses_only_the_transport_interface():
-    """``self._api`` is the transport; nothing but request() reaches the NAS."""
+    """``self._api`` is the transport; nothing but read()/write()/compound() reaches the NAS."""
     tree = _tree(PACKAGE / "synology_client.py")
     used = {
         node.attr

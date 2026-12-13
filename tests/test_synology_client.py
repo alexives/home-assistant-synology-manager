@@ -3,6 +3,7 @@
 import contextlib
 import json
 from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, patch
 
@@ -32,7 +33,9 @@ class FakeTransport:
         self.calls: list[tuple[str, str, dict, dict]] = []
         self.available_apis = apis if apis is not None else {"SYNO.Docker.Container": {}}
         self.configuration_url = "https://nas.local:5001"
-        self.request = AsyncMock(side_effect=self._route)
+        self.kinds: list[tuple[str, str, str]] = []
+        self.read = AsyncMock(side_effect=partial(self._sent_as, "read"))
+        self.write = AsyncMock(side_effect=partial(self._sent_as, "write"))
         self.compound = AsyncMock(side_effect=self._compound)
         self.refresh_apis = AsyncMock()
 
@@ -46,6 +49,14 @@ class FakeTransport:
             post=True,
         )
         return list((outer.get("data") or {}).get("result") or [])
+
+    async def _sent_as(self, kind, api, method, params=None, **kwargs):
+        self.kinds.append((api, method, kind))
+        return await self._route(api, method, params, **kwargs)
+
+    def kind(self, api: str, method: str) -> set[str]:
+        """How api/method went out: {"read"}, {"write"}, or both."""
+        return {k for a, m, k in self.kinds if (a, m) == (api, method)}
 
     async def _route(self, api, method, params=None, **kwargs):
         self.calls.append((api, method, dict(params or {}), kwargs))
@@ -200,7 +211,6 @@ class TestDsmUpdate:
         )
         assert transport.sent("SYNO.DSM.Info", "getinfo")[0][1] == {
             "version": 2,
-            "idempotent": True,
         }
 
     async def test_get_dsm_update_not_available(self):
@@ -1281,7 +1291,7 @@ class TestTasks:
         assert tasks[1000].next_run is None  # "bootup"
         params, kwargs = transport.sent("SYNO.Core.TaskScheduler", "list")[0]
         assert params == {"sort_by": "name", "sort_direction": "ASC", "offset": 0, "limit": 100}
-        assert kwargs == {"version": 3, "idempotent": True}
+        assert kwargs == {"version": 3}
 
     async def test_get_tasks_without_history_uses_fallback_zone(self):
         client, _ = self._client(lambda _id: SynologyApiError("SYNO.Core.TaskScheduler", "x", 4800))
@@ -1310,7 +1320,7 @@ class TestTasks:
 
 
 WRITES = [
-    ("run_task", ("1", "admin"), "SYNO.Core.TaskScheduler", "run"),
+    ("run_task", (1, "admin"), "SYNO.Core.TaskScheduler", "run"),
     ("start_package", ("Git",), "SYNO.Core.Package.Control", "start"),
     ("stop_package", ("Git",), "SYNO.Core.Package.Control", "stop"),
 ]
@@ -1321,21 +1331,17 @@ READS = [
 
 
 @pytest.mark.parametrize(("name", "args", "api", "method"), WRITES)
-async def test_writes_are_not_marked_idempotent(name, args, api, method):
-    """The transport resends only idempotent requests; a write must never be one."""
+async def test_writes_go_out_as_writes(name, args, api, method):
+    """Only reads are sent again after a timeout; a write must never be one."""
     client, transport = make_client({(api, method): ok()})
     with contextlib.suppress(Exception):
         await getattr(client, name)(*args)
-    sent = transport.sent(api, method)
-    assert sent
-    assert not any(kwargs.get("idempotent") for _, kwargs in sent)
+    assert transport.kind(api, method) == {"write"}
 
 
 @pytest.mark.parametrize(("name", "args", "api", "method"), READS)
-async def test_poll_reads_are_marked_idempotent(name, args, api, method):
+async def test_poll_reads_go_out_as_reads(name, args, api, method):
     client, transport = make_client({(api, method): ok({"tasks": [], "packages": []})})
     with contextlib.suppress(Exception):
         await getattr(client, name)(*args)
-    sent = transport.sent(api, method)
-    assert sent
-    assert all(kwargs.get("idempotent") for _, kwargs in sent)
+    assert transport.kind(api, method) == {"read"}

@@ -71,7 +71,7 @@ class TestEncodeParams:
 async def test_get_request_passes_version_and_encoded_params(hass: HomeAssistant):
     dsm = make_dsm(get=OK)
     transport, _ = bind(hass, dsm)
-    assert await transport.request("SYNO.X", "list", {"on": True}, version=2) == OK
+    assert await transport.write("SYNO.X", "list", {"on": True}, version=2) == OK
     dsm.get.assert_awaited_once_with("SYNO.X", "list", {"on": "true"}, max_version=2)
     dsm.post.assert_not_awaited()
 
@@ -79,7 +79,7 @@ async def test_get_request_passes_version_and_encoded_params(hass: HomeAssistant
 async def test_post_request_sends_token_header_when_session_has_one(hass: HomeAssistant):
     dsm = make_dsm(post=OK, token="tok")
     transport, _ = bind(hass, dsm)
-    await transport.request("SYNO.X", "start", {}, post=True)
+    await transport.write("SYNO.X", "start", {}, post=True)
     dsm.post.assert_awaited_once_with("SYNO.X", "start", {}, headers={"X-SYNO-TOKEN": "tok"})
 
 
@@ -96,7 +96,7 @@ async def test_post_request_sends_token_header_when_session_has_one(hass: HomeAs
 async def test_lost_session_logs_in_again_and_retries_once(hass: HomeAssistant, first_error):
     dsm = make_dsm(get=[first_error, OK])
     transport, syno_api = bind(hass, dsm)
-    assert await transport.request("SYNO.X", "list") == OK
+    assert await transport.write("SYNO.X", "list") == OK
     syno_api.async_login.assert_awaited_once()
     assert dsm.get.await_count == 2
 
@@ -105,7 +105,7 @@ async def test_second_session_failure_is_raised(hass: HomeAssistant):
     dsm = make_dsm(get=[SynologyDSMNotLoggedInException(), SynologyDSMNotLoggedInException()])
     transport, syno_api = bind(hass, dsm)
     with pytest.raises(SynologyDSMNotLoggedInException):
-        await transport.request("SYNO.X", "list")
+        await transport.write("SYNO.X", "list")
     syno_api.async_login.assert_awaited_once()
 
 
@@ -114,14 +114,14 @@ async def test_failed_login_is_a_connection_error(hass: HomeAssistant):
     transport, syno_api = bind(hass, dsm)
     syno_api.async_login.side_effect = SynologyDSMRequestException(OSError("down"))
     with pytest.raises(SynologyConnectionError, match="Login to the NAS failed"):
-        await transport.request("SYNO.X", "list")
+        await transport.write("SYNO.X", "list")
 
 
 async def test_other_errors_are_not_retried(hass: HomeAssistant):
     dsm = make_dsm(get=[SynologyDSMAPIErrorException("SYNO.X", 120, {"name": "id"})])
     transport, syno_api = bind(hass, dsm)
     with pytest.raises(SynologyApiError) as raised:
-        await transport.request("SYNO.X", "list")
+        await transport.write("SYNO.X", "list")
     assert raised.value.error_code == 120
     assert raised.value.details == {"name": "id"}
     syno_api.async_login.assert_not_awaited()
@@ -132,7 +132,7 @@ async def test_a_failed_read_is_sent_once_more(hass: HomeAssistant):
     """A timeout or reset on a GET: send it again, without logging in."""
     dsm = make_dsm(get=[SynologyDSMRequestException(OSError("reset")), OK])
     transport, syno_api = bind(hass, dsm)
-    assert await transport.request("SYNO.X", "list", idempotent=True) == OK
+    assert await transport.read("SYNO.X", "list") == OK
     assert dsm.get.await_count == 2
     syno_api.async_login.assert_not_awaited()
 
@@ -142,7 +142,7 @@ async def test_a_read_that_fails_twice_raises(hass: HomeAssistant):
     dsm = make_dsm(get=[error, error])
     transport, _ = bind(hass, dsm)
     with pytest.raises(SynologyDSMRequestException):
-        await transport.request("SYNO.X", "list", idempotent=True)
+        await transport.read("SYNO.X", "list")
     assert dsm.get.await_count == 2
 
 
@@ -151,7 +151,7 @@ async def test_a_failed_get_write_is_not_sent_again(hass: HomeAssistant):
     dsm = make_dsm(get=[SynologyDSMRequestException(TimeoutError()), OK])
     transport, syno_api = bind(hass, dsm)
     with pytest.raises(SynologyDSMRequestException):
-        await transport.request("SYNO.Core.TaskScheduler", "run", {"tasks": "[]"}, version=2)
+        await transport.write("SYNO.Core.TaskScheduler", "run", {"tasks": "[]"}, version=2)
     dsm.get.assert_awaited_once()
     syno_api.async_login.assert_not_awaited()
 
@@ -161,7 +161,7 @@ async def test_a_failed_write_is_not_sent_again(hass: HomeAssistant):
     dsm = make_dsm(post=[SynologyDSMRequestException(OSError("reset")), OK])
     transport, syno_api = bind(hass, dsm)
     with pytest.raises(SynologyDSMRequestException):
-        await transport.request("SYNO.X", "start", post=True)
+        await transport.write("SYNO.X", "start", post=True)
     dsm.post.assert_awaited_once()
     syno_api.async_login.assert_not_awaited()
 
@@ -193,28 +193,28 @@ async def test_permission_denied_has_its_own_error(hass: HomeAssistant):
     dsm = make_dsm(get=[SynologyDSMAPIErrorException("SYNO.X", 105, None)])
     transport, _ = bind(hass, dsm)
     with pytest.raises(SynologyPermissionError):
-        await transport.request("SYNO.X", "list")
+        await transport.write("SYNO.X", "list")
 
 
 async def test_raise_on_error_false_returns_dsm_error_body(hass: HomeAssistant):
     errors = {"uninstall_packages": {"Node.js_v22": ""}}
     dsm = make_dsm(post=[SynologyDSMAPIErrorException("SYNO.X", 4526, errors)])
     transport, _ = bind(hass, dsm)
-    result = await transport.request("SYNO.X", "check", post=True, raise_on_error=False)
+    result = await transport.write("SYNO.X", "check", post=True, raise_on_error=False)
     assert result == {"success": False, "error": {"code": 4526, "errors": errors}}
 
 
 async def test_session_error_retries_even_without_raising(hass: HomeAssistant):
     dsm = make_dsm(post=[SynologyDSMAPIErrorException("SYNO.X", 119, None), OK])
     transport, syno_api = bind(hass, dsm)
-    assert await transport.request("SYNO.X", "check", post=True, raise_on_error=False) == OK
+    assert await transport.write("SYNO.X", "check", post=True, raise_on_error=False) == OK
     syno_api.async_login.assert_awaited_once()
 
 
 async def test_unloaded_synology_dsm_entry_is_a_connection_error(hass: HomeAssistant):
     transport, _ = bind(hass, make_dsm(get=OK), state=ConfigEntryState.SETUP_RETRY)
     with pytest.raises(SynologyConnectionError, match="not loaded"):
-        await transport.request("SYNO.X", "list")
+        await transport.write("SYNO.X", "list")
     assert transport.available_apis == {}
 
 
@@ -222,7 +222,7 @@ async def test_removed_synology_dsm_entry_is_a_connection_error(hass: HomeAssist
     hass.config_entries.async_get_entry = {}.get
     transport = SynologyTransport(hass, "gone")
     with pytest.raises(SynologyConnectionError, match="removed"):
-        await transport.request("SYNO.X", "list")
+        await transport.write("SYNO.X", "list")
     assert transport.configuration_url is None
 
 
@@ -233,7 +233,7 @@ async def test_follows_a_reloaded_synology_dsm_entry(hass: HomeAssistant):
     entry = hass.config_entries.async_get_entry(transport.dsm_entry_id)
     new = make_dsm(get=OK)
     entry.runtime_data = SimpleNamespace(api=SimpleNamespace(dsm=new, async_login=AsyncMock()))
-    await transport.request("SYNO.X", "list")
+    await transport.write("SYNO.X", "list")
     old.get.assert_not_awaited()
     new.get.assert_awaited_once()
 
@@ -247,7 +247,7 @@ async def test_configuration_url_and_apis(hass: HomeAssistant):
 async def test_unexpected_response_type_raises(hass: HomeAssistant):
     transport, _ = bind(hass, make_dsm(get="<html>"))
     with pytest.raises(SynologyApiError, match="unexpected response"):
-        await transport.request("SYNO.X", "list")
+        await transport.write("SYNO.X", "list")
 
 
 async def test_each_transport_uses_its_own_dsm_entry(hass: HomeAssistant):
@@ -264,7 +264,7 @@ async def test_each_transport_uses_its_own_dsm_entry(hass: HomeAssistant):
     }
     hass.config_entries.async_get_entry = entries.get
 
-    await SynologyTransport(hass, "pecos").request("SYNO.X", "list")
+    await SynologyTransport(hass, "pecos").read("SYNO.X", "list")
 
     pecos.get.assert_awaited_once()
     rio.get.assert_not_awaited()
@@ -335,3 +335,19 @@ async def test_compound_session_error_after_login_is_returned(hass: HomeAssistan
     assert await transport.compound(REQUESTS) == [LOST]
     syno_api.async_login.assert_awaited_once()
     assert dsm.post.await_count == 2
+
+
+async def test_a_read_logs_in_again_after_a_lost_session(hass: HomeAssistant):
+    dsm = make_dsm(get=[SynologyDSMAPIErrorException("SYNO.X", 119, None), OK])
+    transport, syno_api = bind(hass, dsm)
+    assert await transport.read("SYNO.X", "list") == OK
+    syno_api.async_login.assert_awaited_once()
+
+
+async def test_a_write_logs_in_again_after_a_lost_session(hass: HomeAssistant):
+    """DSM refused the request before doing anything, so sending it again is safe."""
+    dsm = make_dsm(get=[SynologyDSMAPIErrorException("SYNO.X", 119, None), OK])
+    transport, syno_api = bind(hass, dsm)
+    assert await transport.write("SYNO.Core.TaskScheduler", "run") == OK
+    syno_api.async_login.assert_awaited_once()
+    assert dsm.get.await_count == 2

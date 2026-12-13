@@ -1,7 +1,8 @@
 """The one path from Synology Manager to the NAS.
 
-Every NAS call goes through ``SynologyTransport.request()`` (or
-``compound()``, which sends a ``SYNO.Entry.Request`` through it). It reuses the
+Every NAS call goes through ``SynologyTransport.read()`` or ``write()`` (or
+``compound()``, which sends a ``SYNO.Entry.Request``). Reads are also sent
+again after a timeout; writes are not, since DSM may have done the work. It reuses the
 connection of the core ``synology_dsm`` config entry this entry is bound to
 (its ``SynoApi`` and the ``py-synologydsm-api`` ``SynologyDSM`` session), and
 it holds the only reconnect logic: on a lost session it logs in again through
@@ -165,7 +166,22 @@ class SynologyTransport:
         scheme = "https" if entry.data.get("ssl") else "http"
         return f"{scheme}://{entry.data.get('host')}:{entry.data.get('port')}"
 
-    async def request(
+    async def read(
+        self,
+        api: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        version: int | None = None,
+    ) -> dict[str, Any]:
+        """Send a request that changes nothing on the NAS.
+
+        On a lost session it logs in again and sends once more; after a
+        timeout or a dropped connection it also sends once more.
+        """
+        return await self._request(api, method, params, version=version, resend_on_failure=True)
+
+    async def write(
         self,
         api: str,
         method: str,
@@ -175,28 +191,50 @@ class SynologyTransport:
         post: bool = False,
         json_values: bool = False,
         raise_on_error: bool = True,
-        idempotent: bool = False,
     ) -> dict[str, Any]:
-        """Send one request; on a lost session, log in again and retry once.
+        """Send a request that may change something on the NAS.
 
-        ``idempotent`` marks a request that changes nothing on the NAS (a
-        read): after a timeout or a dropped connection it is sent once more.
-        Without it the error goes to the caller, since DSM may already have
-        done the work (many DSM writes are GETs: task run, package start).
+        On a lost session it logs in again and sends once more: DSM refused
+        the request before doing anything. A timeout or a dropped connection
+        goes to the caller, since DSM may already have done the work. Many
+        DSM writes are GETs (task run, package start, container create), so
+        this is about what the request does, not its HTTP method.
 
-        ``version`` pins the API version (default: the highest the NAS
-        offers). ``post`` sends a form POST, which DSM write methods need.
-        With ``raise_on_error=False`` a DSM error comes back as DSM's own
-        ``{"success": false, "error": {"code", "errors"}}`` body, for
-        callers that read the error payload (the pre-upgrade check's 4526).
+        ``post`` sends a form POST, which some DSM write methods need. With
+        ``raise_on_error=False`` a DSM error comes back as DSM's own
+        ``{"success": false, "error": {"code", "errors"}}`` body, for callers
+        that read the error payload (the pre-upgrade check's 4526).
         """
+        return await self._request(
+            api,
+            method,
+            params,
+            version=version,
+            post=post,
+            json_values=json_values,
+            raise_on_error=raise_on_error,
+        )
+
+    async def _request(
+        self,
+        api: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        version: int | None = None,
+        post: bool = False,
+        json_values: bool = False,
+        raise_on_error: bool = True,
+        resend_on_failure: bool = False,
+    ) -> dict[str, Any]:
+        """``version`` pins the API version (default: the highest the NAS offers)."""
         encoded = encode_params(params or {}, json_values=json_values)
         try:
             return await self._send_logged_in(api, method, encoded, version, post, raise_on_error)
         except SynologyDSMRequestException as err:
             # A timeout or dropped connection. A read is safe to send again; a
             # write may have reached the NAS, so its caller decides.
-            if not idempotent:
+            if not resend_on_failure:
                 raise
             _LOGGER.debug("%s %s: request failed (%s), sending it again", api, method, err)
         return await self._send_logged_in(api, method, encoded, version, post, raise_on_error)
@@ -227,7 +265,7 @@ class SynologyTransport:
         across logins, so an API added later (Container Manager installed
         while Home Assistant runs) would stay unknown until a reload.
         """
-        answer = await self.request("SYNO.API.Info", "query", {"query": "all"}, idempotent=True)
+        answer = await self.read("SYNO.API.Info", "query", {"query": "all"})
         apis = answer.get("data")
         if isinstance(apis, dict) and apis:
             self._syno_api().dsm._apis = apis
@@ -239,7 +277,7 @@ class SynologyTransport:
 
         DSM answers the outer request with success even when the session is
         gone: the session error (119) is only inside each inner result, so
-        ``request()`` can't see it (verified live: Container Manager's status
+        ``read()``/``write()`` can't see it (verified live: Container Manager's status
         check failed with 119 until something else logged in). When the first
         failed inner request has a session error and none before it
         succeeded, nothing ran on the NAS, so this logs in again and sends the
@@ -254,7 +292,7 @@ class SynologyTransport:
         return await self._compound_once(params)
 
     async def _compound_once(self, params: dict[str, str]) -> list[dict[str, Any]]:
-        outer = await self.request("SYNO.Entry.Request", "request", params, version=1, post=True)
+        outer = await self._request("SYNO.Entry.Request", "request", params, version=1, post=True)
         return list((outer.get("data") or {}).get("result") or [])
 
     async def _login(self) -> None:
