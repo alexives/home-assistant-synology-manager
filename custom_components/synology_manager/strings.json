@@ -10,28 +10,53 @@
     }
   },
   "config": {
+    "flow_title": "{name}",
     "step": {
       "user": {
-        "title": "Connect to Synology NAS",
-        "description": "Enter your NAS connection details. The account must have admin privileges.",
+        "title": "Pick a Synology NAS",
+        "description": "Synology Manager depends on a configured Synology DSM integration. Pick the one for your NAS. Its DSM account must be an administrator.",
         "data": {
-          "name_prefix": "Entity name prefix",
-          "host": "Host",
-          "port": "Port",
-          "username": "Username",
-          "password": "Password",
-          "ssl": "Use HTTPS",
-          "verify_ssl": "Verify SSL certificate"
+          "dsm_entry_id": "Synology DSM entry",
+          "name_prefix": "Entity name prefix"
+        }
+      },
+      "discovery_confirm": {
+        "title": "Manage {name} with Synology Manager?",
+        "description": "Synology Manager adds update entities for DSM, packages and containers, package and compose project switches, and Task Scheduler buttons. It depends on the configured Synology DSM integration \"{name}\", whose DSM account must be an administrator.",
+        "data": {
+          "name_prefix": "Entity name prefix"
         }
       }
     },
     "abort": {
-      "already_configured": "This Synology NAS is already configured."
+      "already_configured": "Synology Manager is already set up for this NAS.",
+      "no_synology_dsm": "Synology Manager depends on a configured Synology DSM integration.",
+      "finish_repair": "A Synology Manager entry from an earlier version waits for its Synology DSM entry. Fix it in Settings > Repairs."
+    }
+  },
+  "issues": {
+    "bind_dsm": {
+      "title": "Pick the Synology DSM entry for \"{title}\"",
+      "description": "Synology Manager now depends on a configured Synology DSM integration. \"{title}\" ({host}) has none yet. Set up the Synology DSM integration for your NAS if you have not, then select Fix to pick it.",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Pick the Synology DSM entry",
+            "description": "Pick the Synology DSM integration for Synology Manager \"{title}\". Its entities and devices stay the same.",
+            "data": {
+              "dsm_entry_id": "Synology DSM entry"
+            }
+          }
+        },
+        "abort": {
+          "no_synology_dsm": "No Synology DSM entry is loaded. Set up the Synology DSM integration for your NAS, then select Fix again.",
+          "entry_removed": "This Synology Manager entry was removed."
+        }
+      }
     },
-    "error": {
-      "authentication_error": "Invalid credentials. Ensure the account has admin privileges.",
-      "cannot_connect": "Cannot connect to the NAS. Check the host, port, and SSL settings.",
-      "unknown": "An unexpected error occurred."
+    "not_admin": {
+      "title": "Synology DSM account is not an administrator",
+      "description": "DSM refused requests from \"{title}\" with error 105 (insufficient privileges). Synology Manager needs the Synology DSM integration's account to be in the DSM administrators group."
     }
   }
 }

@@ -245,7 +245,7 @@ class SynologyPackageUpdateEntity(SynologyManagerEntity, UpdateEntity):
         )
         # Best-effort: a failed scan must not report a successful upgrade as failed.
         try:
-            await self.hass.async_add_executor_job(self.coordinator.client.trigger_security_scan)
+            await self.coordinator.client.trigger_security_scan()
         except Exception:
             _LOGGER.warning(
                 "Post-upgrade security scan failed for %s", self._package_id, exc_info=True

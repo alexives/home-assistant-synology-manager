@@ -38,12 +38,18 @@ Copy `custom_components/synology_manager` to your HA `custom_components` directo
 
 ## Configuration
 
-The integration is configured via the UI. You'll need:
+Synology Manager uses the connection of Home Assistant's built-in
+[Synology DSM](https://www.home-assistant.io/integrations/synology_dsm/) integration;
+it stores no NAS credentials of its own.
 
-- NAS hostname or IP address
-- Port (default: 5001 for HTTPS)
-- Admin username and password
-- OTP code if 2FA is enabled
+1. Set up the Synology DSM integration for your NAS. Its DSM account must be in the
+   administrators group: package, Docker and Task Scheduler control need it.
+2. Add Synology Manager and pick that Synology DSM entry.
+
+Upgrading from 0.7 or earlier: an existing entry moves to the Synology DSM entry with
+the same host on the first start, and keeps its entities and devices. If no Synology
+DSM entry matches, Settings → Repairs says so: set up Synology DSM for that host, then
+restart Home Assistant.
 
 ## Container image pulls (ghcr.io / lscr.io)
 
@@ -74,5 +80,5 @@ Schedule the pull task before the cleanup task.
 
 - Home Assistant 2026.9+ (for sub-devices)
 - DSM 7.0+
-- Admin account on the NAS
+- The Synology DSM integration set up for the NAS, with an admin DSM account
 - Container Manager installed (for container update and switch entities)

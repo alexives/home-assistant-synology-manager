@@ -4,8 +4,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.synology_manager.api import SynologyPermissionError
+from custom_components.synology_manager.const import DOMAIN
 from custom_components.synology_manager.coordinator import SynologyManagerCoordinator
 from custom_components.synology_manager.synology_client import (
     ContainerInfo,
@@ -19,7 +23,8 @@ from custom_components.synology_manager.synology_client import (
 @pytest.fixture
 def mock_client():
     """Create a mock SynologyClient."""
-    client = MagicMock()
+    client = MagicMock(spec=SynologyClient)
+    client.has_docker = True
     client.get_dsm_update.return_value = DsmUpdateInfo(
         installed_version="7.2.1-69057",
         latest_version="7.2.2-72806",
@@ -104,21 +109,35 @@ async def test_coordinator_packages_failure_preserves_other_data(
     assert len(coordinator.data["project_updates"]) == 1
 
 
-async def test_coordinator_core_failure_recovers_after_reconnect(
-    hass: HomeAssistant, mock_client
-) -> None:
-    """A stale SysInfo/Package session is reconnected and the fetch retried."""
-    dsm = mock_client.get_dsm_update.return_value
-    packages = mock_client.get_packages.return_value
-    mock_client.get_dsm_update.side_effect = [Exception("Invalid session"), dsm]
-    mock_client.get_packages.side_effect = [Exception("Invalid session"), packages]
+async def test_coordinator_does_not_retry_itself(hass: HomeAssistant, mock_client) -> None:
+    """Reconnect and retry live in the transport only; a failure here is final."""
+    mock_client.get_dsm_update.side_effect = [Exception("down"), None]
 
     coordinator = SynologyManagerCoordinator(hass, mock_client, "Test Nas")
     await coordinator.async_refresh()
 
-    assert coordinator.data["dsm"] is dsm
-    assert coordinator.data["packages"] == packages
-    assert mock_client.reconnect.called
+    assert coordinator.data["dsm"] is None
+    assert mock_client.get_dsm_update.await_count == 1
+    assert "dsm" in coordinator.data["failed_sources"]
+
+
+async def test_permission_denied_raises_and_clears_repair_issue(
+    hass: HomeAssistant, mock_client
+) -> None:
+    """DSM error 105 means the synology_dsm account is not an admin: say so in Repairs."""
+    entry = MockConfigEntry(domain=DOMAIN, title="Synology Manager (NAS)")
+    entry.add_to_hass(hass)
+    mock_client.get_packages.side_effect = SynologyPermissionError("SYNO.Core.Package", "list", 105)
+    coordinator = SynologyManagerCoordinator(hass, mock_client, "Test Nas")
+    coordinator.config_entry = entry
+    issue_id = f"not_admin_{entry.entry_id}"
+
+    await coordinator.async_refresh()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+
+    mock_client.get_packages.side_effect = None
+    await coordinator.async_refresh()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_coordinator_all_fail_raises(hass: HomeAssistant, mock_client) -> None:

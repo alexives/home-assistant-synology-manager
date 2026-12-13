@@ -9,7 +9,7 @@ reads the ``filter`` query param into the search box).
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from homeassistant.components import persistent_notification
@@ -42,16 +42,16 @@ async def run_action(
     hass: HomeAssistant,
     entry_id: str,
     description: str,
-    func: Callable[..., Any],
+    func: Callable[..., Awaitable[Any]],
     *args: Any,
 ) -> Any:
-    """Run a sync client call; on failure log, notify, and raise for the popup.
+    """Run a client call; on failure log, notify, and raise for the popup.
 
     The notification id is stable per config entry so repeated failures
     replace the notification instead of piling up.
     """
     try:
-        return await hass.async_add_executor_job(func, *args)
+        return await func(*args)
     except HomeAssistantError:
         raise
     except Exception as err:

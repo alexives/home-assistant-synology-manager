@@ -12,15 +12,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.synology_manager import async_remove_config_entry_device
-from custom_components.synology_manager.const import (
-    CONF_HOST,
-    CONF_PASSWORD,
-    CONF_PORT,
-    CONF_SSL,
-    CONF_USERNAME,
-    CONF_VERIFY_SSL,
-    DOMAIN,
-)
+from custom_components.synology_manager.const import CONF_DSM_ENTRY_ID, DOMAIN
 from custom_components.synology_manager.synology_client import (
     ContainerInfo,
     DsmUpdateInfo,
@@ -29,15 +21,6 @@ from custom_components.synology_manager.synology_client import (
     SynologyClient,
     TaskInfo,
 )
-
-MOCK_CONFIG = {
-    CONF_HOST: "192.168.1.100",
-    CONF_PORT: 5001,
-    CONF_USERNAME: "admin",
-    CONF_PASSWORD: "secret",
-    CONF_SSL: True,
-    CONF_VERIFY_SSL: False,
-}
 
 
 def _container(name: str, project: str) -> ContainerInfo:
@@ -60,7 +43,7 @@ def _client(
     tasks: list[TaskInfo] | None = None,
     dsm_version: str = "DSM 7.4.1-86400",
 ) -> MagicMock:
-    client = MagicMock()
+    client = MagicMock(spec=SynologyClient)
     client.get_dsm_update.return_value = DsmUpdateInfo(
         installed_version=dsm_version,
         latest_version=None,
@@ -93,8 +76,10 @@ MEALIE = ProjectInfo(project_id="uuid-1", name="mealie", display_name="Mealie", 
 
 
 @pytest.fixture
-def entry(hass: HomeAssistant) -> MockConfigEntry:
-    entry = MockConfigEntry(domain=DOMAIN, title="NAS", data=MOCK_CONFIG)
+def entry(hass: HomeAssistant, dsm_entry: MockConfigEntry) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="NAS", version=2, data={CONF_DSM_ENTRY_ID: dsm_entry.entry_id}
+    )
     entry.add_to_hass(hass)
     return entry
 

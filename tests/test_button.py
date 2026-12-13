@@ -1,17 +1,18 @@
 """Tests for Synology Manager button entities."""
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
 from custom_components.synology_manager.button import SynologySecurityScanButtonEntity
+from custom_components.synology_manager.synology_client import SynologyClient
 
 
 @pytest.fixture
 def mock_coordinator():
     """Create a mock coordinator."""
     coordinator = MagicMock()
-    coordinator.client = MagicMock()
+    coordinator.client = MagicMock(spec=SynologyClient)
     coordinator.config_entry = MagicMock()
     coordinator.config_entry.entry_id = "test_entry_id"
     coordinator.server_name = "Test Nas"
@@ -31,13 +32,10 @@ class TestSecurityScanButton:
         """Pressing the button runs the client's security scan trigger."""
         entity = SynologySecurityScanButtonEntity(mock_coordinator)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock()
 
         await entity.async_press()
 
-        entity.hass.async_add_executor_job.assert_called_once_with(
-            mock_coordinator.client.trigger_security_scan
-        )
+        mock_coordinator.client.trigger_security_scan.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_press_failure_surfaces_as_popup_and_notification(self, mock_coordinator):
@@ -48,8 +46,8 @@ class TestSecurityScanButton:
 
         entity = SynologySecurityScanButtonEntity(mock_coordinator)
         entity.hass = MagicMock()
-        entity.hass.async_add_executor_job = AsyncMock(
-            side_effect=RuntimeError("Security scan start failed: DSM error 119")
+        mock_coordinator.client.trigger_security_scan.side_effect = RuntimeError(
+            "Security scan start failed: DSM error 119"
         )
 
         with (

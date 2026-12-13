@@ -1,76 +1,58 @@
-"""Config flow for Synology Manager integration."""
+"""Config flow for Synology Manager integration.
+
+Synology Manager holds no NAS credentials: it reuses the connection of a
+configured Synology DSM (core ``synology_dsm``) entry. The user step picks
+that entry; discovery (zeroconf/ssdp of the NAS, or a Synology DSM entry
+found at startup) offers it for confirmation.
+"""
 
 from __future__ import annotations
 
-import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
+from homeassistant.core import callback
+from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
+from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
+from .binding import bound_dsm_entry_ids, dsm_entries, find_dsm_entry
 from .const import (
-    CONF_HOST,
+    CONF_DSM_ENTRY_ID,
     CONF_NAME_PREFIX,
-    CONF_PASSWORD,
-    CONF_PORT,
-    CONF_SSL,
-    CONF_USERNAME,
-    CONF_VERIFY_SSL,
     DEFAULT_NAME_PREFIX,
-    DEFAULT_PORT,
-    DEFAULT_SSL,
-    DEFAULT_VERIFY_SSL,
     DOMAIN,
 )
-from .synology_client import SynologyAuthenticationError, SynologyClient, SynologyConnectionError
-
-_LOGGER = logging.getLogger(__name__)
-
-STEP_USER_DATA_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_NAME_PREFIX, default=DEFAULT_NAME_PREFIX): str,
-        vol.Required(CONF_HOST): str,
-        vol.Required(CONF_PORT, default=DEFAULT_PORT): int,
-        vol.Required(CONF_USERNAME): str,
-        vol.Required(CONF_PASSWORD): str,
-        vol.Required(CONF_SSL, default=DEFAULT_SSL): bool,
-        vol.Required(CONF_VERIFY_SSL, default=DEFAULT_VERIFY_SSL): bool,
-    }
-)
 
 
-class InvalidAuth(Exception):
-    """Error to indicate invalid authentication."""
-
-
-class CannotConnect(Exception):
-    """Error to indicate the NAS is unreachable."""
-
-
-async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict:
-    """Validate credentials by connecting to the NAS."""
-    client = SynologyClient(
-        host=data[CONF_HOST],
-        port=data[CONF_PORT],
-        username=data[CONF_USERNAME],
-        password=data[CONF_PASSWORD],
-        secure=data[CONF_SSL],
-        verify_ssl=data[CONF_VERIFY_SSL],
+def dsm_entry_selector(entries: list[ConfigEntry]) -> SelectSelector:
+    """A dropdown of Synology DSM entries, by title."""
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[SelectOptionDict(value=e.entry_id, label=e.title) for e in entries],
+            mode=SelectSelectorMode.DROPDOWN,
+        )
     )
-    try:
-        await hass.async_add_executor_job(client.connect)
-    except SynologyAuthenticationError as err:
-        raise InvalidAuth from err
-    except SynologyConnectionError as err:
-        raise CannotConnect from err
-    return {"host": data[CONF_HOST]}
 
 
 class SynologyManagerConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Synology Manager."""
 
-    VERSION = 1
+    VERSION = 2
+
+    _dsm_entry: ConfigEntry | None = None
 
     @staticmethod
     @callback
@@ -78,70 +60,96 @@ class SynologyManagerConfigFlow(ConfigFlow, domain=DOMAIN):
         """Get the options flow handler."""
         return SynologyManagerOptionsFlow(config_entry)
 
-    async def async_step_reauth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Handle re-authentication after credentials become invalid."""
-        return await self.async_step_reauth_confirm()
-
-    async def async_step_reauth_confirm(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Handle re-authentication confirmation."""
-        errors: dict[str, str] | None = None
-
-        if user_input is not None:
-            reauth_entry = self._get_reauth_entry()
-            data = {**reauth_entry.data, **user_input}
-            try:
-                await validate_input(self.hass, data)
-            except InvalidAuth:
-                errors = {"base": "authentication_error"}
-            except CannotConnect:
-                errors = {"base": "cannot_connect"}
-            except Exception:
-                _LOGGER.exception("Unexpected exception during reauth validation")
-                errors = {"base": "unknown"}
-            else:
-                return self.async_update_reload_and_abort(reauth_entry, data=data)
-
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_USERNAME): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
-            errors=errors,
+    def _create(self, dsm_entry: ConfigEntry, name_prefix: str) -> ConfigFlowResult:
+        return self.async_create_entry(
+            title=f"Synology Manager ({dsm_entry.title})",
+            data={CONF_DSM_ENTRY_ID: dsm_entry.entry_id, CONF_NAME_PREFIX: name_prefix},
         )
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Handle the initial step."""
-        errors: dict[str, str] | None = None
+        """Pick the Synology DSM entry (NAS) to manage."""
+        choices = {e.entry_id: e for e in dsm_entries(self.hass, loaded_only=True)}
+        if not choices:
+            return self.async_abort(reason="no_synology_dsm")
 
         if user_input is not None:
-            try:
-                await validate_input(self.hass, user_input)
-            except InvalidAuth:
-                errors = {"base": "authentication_error"}
-            except CannotConnect:
-                errors = {"base": "cannot_connect"}
-            except Exception:
-                _LOGGER.exception("Unexpected exception during validation")
-                errors = {"base": "unknown"}
-            else:
-                host = user_input[CONF_HOST]
-                port = user_input[CONF_PORT]
-                await self.async_set_unique_id(f"{host}_{port}")
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=f"Synology NAS ({host})",
-                    data=user_input,
-                )
+            dsm_entry = choices[user_input[CONF_DSM_ENTRY_ID]]
+            # A discovery offer for this NAS may be open; picking it here wins,
+            # and Home Assistant closes that offer when this entry is created.
+            await self.async_set_unique_id(
+                dsm_entry.unique_id or dsm_entry.entry_id, raise_on_progress=False
+            )
+            self._abort_if_unique_id_configured()
+            return self._create(dsm_entry, user_input[CONF_NAME_PREFIX])
 
+        unbound = [e for e in choices if e not in bound_dsm_entry_ids(self.hass)]
+        default = unbound[0] if unbound else next(iter(choices))
         return self.async_show_form(
             step_id="user",
-            data_schema=STEP_USER_DATA_SCHEMA,
-            errors=errors,
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_DSM_ENTRY_ID, default=default): dsm_entry_selector(
+                        list(choices.values())
+                    ),
+                    vol.Required(CONF_NAME_PREFIX, default=DEFAULT_NAME_PREFIX): str,
+                }
+            ),
+        )
+
+    async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
+        """The NAS announced itself; offer it if a Synology DSM entry manages it."""
+        macs = str(discovery_info.properties.get("mac_address", "")).split("|")
+        return await self._async_from_dsm_entry(
+            find_dsm_entry(self.hass, host=discovery_info.host, macs=macs)
+        )
+
+    async def async_step_ssdp(self, discovery_info: SsdpServiceInfo) -> ConfigFlowResult:
+        """The NAS announced itself; offer it if a Synology DSM entry manages it."""
+        host = urlparse(discovery_info.ssdp_location or "").hostname
+        serial = discovery_info.upnp.get("serialNumber")
+        return await self._async_from_dsm_entry(
+            find_dsm_entry(self.hass, host=host, macs=[serial] if serial else None)
+        )
+
+    async def async_step_integration_discovery(
+        self, discovery_info: dict[str, Any]
+    ) -> ConfigFlowResult:
+        """A Synology DSM entry without a Synology Manager entry, found at startup."""
+        return await self._async_from_dsm_entry(
+            self.hass.config_entries.async_get_entry(discovery_info[CONF_DSM_ENTRY_ID])
+        )
+
+    async def _async_from_dsm_entry(self, dsm_entry: ConfigEntry | None) -> ConfigFlowResult:
+        """Offer a discovered NAS only when a Synology DSM entry provides its connection."""
+        if dsm_entry is None:
+            return self.async_abort(reason="no_synology_dsm")
+        await self.async_set_unique_id(dsm_entry.unique_id or dsm_entry.entry_id)
+        self._abort_if_unique_id_configured()
+        if dsm_entry.entry_id in bound_dsm_entry_ids(self.hass):
+            return self.async_abort(reason="already_configured")
+        if any(
+            self.hass.config_entries.async_get_entry(e.data.get(CONF_DSM_ENTRY_ID) or "") is None
+            for e in self._async_current_entries(include_ignore=False)
+        ):
+            # An entry from 0.7 still waits for its binding; Repairs offers it.
+            return self.async_abort(reason="finish_repair")
+        self._dsm_entry = dsm_entry
+        self.context["title_placeholders"] = {"name": dsm_entry.title}
+        return await self.async_step_discovery_confirm()
+
+    async def async_step_discovery_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Confirm a discovered NAS."""
+        assert self._dsm_entry is not None
+        if user_input is not None:
+            return self._create(self._dsm_entry, user_input[CONF_NAME_PREFIX])
+        return self.async_show_form(
+            step_id="discovery_confirm",
+            data_schema=vol.Schema(
+                {vol.Required(CONF_NAME_PREFIX, default=DEFAULT_NAME_PREFIX): str}
+            ),
+            description_placeholders={"name": self._dsm_entry.title},
         )
 
 
