@@ -605,11 +605,6 @@ class TestDockerWrites:
                 ("SYNO.Docker.Container", "stop"): ok(),
                 ("SYNO.Docker.Container", "delete"): ok(),
                 ("SYNO.Docker.Container", "create"): ok(),
-                ("SYNO.Docker.Image", "pull_start"): ok({"task_id": "t1"}),
-                ("SYNO.Docker.Image", "pull_status"): [
-                    ok({"finished": False}),
-                    ok({"finished": True}),
-                ],
             }
         )
 
@@ -640,7 +635,7 @@ class TestDockerWrites:
 
     async def test_update_container_in_project_builds_twice(self):
         client, transport = self._client(compound({"success": True, "data": {}}))
-        await client.update_container("web", "ghcr.io/org/web:latest")
+        await client.update_container("web", "nginx:1.27")
         assert [c["method"] for c in self._project_calls(transport)] == ["build", "build"]
         assert not transport.sent("SYNO.Docker.Image", "pull_start")
 
@@ -654,22 +649,11 @@ class TestDockerWrites:
             "is_run_instantly": True,
         }
 
-    async def test_update_project_pulls_docker_hub_images_only(self):
+    async def test_update_project_builds_without_pulling(self):
         client, transport = self._client(compound({"success": True, "data": {}}))
-        await client.update_project("pid-1", ["nginx:1.27", "ghcr.io/org/app:2"])
-        assert [p for p, _ in transport.sent("SYNO.Docker.Image", "pull_start")] == [
-            {"repository": "nginx", "tag": "1.27"}
-        ]
-        assert len(transport.sent("SYNO.Docker.Image", "pull_status")) == 2
+        await client.update_project("pid-1")
         assert [c["method"] for c in self._project_calls(transport)] == ["build", "build"]
-
-    async def test_pull_failure_still_rebuilds(self):
-        client, transport = self._client(compound({"success": True, "data": {}}))
-        transport.routes[("SYNO.Docker.Image", "pull_start")] = SynologyApiError(
-            "SYNO.Docker.Image", "pull_start", 117
-        )
-        await client.update_project("pid-1", ["nginx:1.27"])
-        assert [c["method"] for c in self._project_calls(transport)] == ["build", "build"]
+        assert not transport.sent("SYNO.Docker.Image", "pull_start")
 
 
 class TestCompoundRequests:

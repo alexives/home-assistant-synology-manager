@@ -51,27 +51,25 @@ the same host on the first start, and keeps its entities and devices. If no Syno
 DSM entry matches, Settings → Repairs says so: set up Synology DSM for that host, then
 restart Home Assistant.
 
-## Container image pulls (ghcr.io / lscr.io)
+## Container image pulls
 
-Synology doesn't detect updates for `ghcr.io` / `lscr.io` images itself, so for those
-it just rebuilds from whatever image is already on disk, so a newer one only gets
-applied if it has already been pulled. If you use those registries, the easiest fix is
-to set up a couple of **Synology Task Scheduler** tasks (Control Panel → Task Scheduler
-→ Create → Scheduled Task → User-defined script, run as `root`, e.g. daily) to keep
-those images current without filling up the disk:
+The integration does not pull images. A container or compose-project update rebuilds
+from whatever image is already on disk, so a newer image only gets applied if it has
+already been pulled. Set up a couple of **Synology Task Scheduler** tasks (Control
+Panel → Task Scheduler → Create → Scheduled Task → User-defined script, run as `root`,
+e.g. daily) to keep the images current without filling up the disk:
 
-**Pull task** - pull the latest image for every running compose-project container on
-those registries:
+**Pull task** - pull the latest image for every running compose-project container:
 
 ```sh
-docker ps --filter "label=com.docker.compose.project" --format '{{.Image}}' | grep -E '^(ghcr\.io|lscr\.io)/' | sort -u | xargs -I{} docker pull {}
+docker ps --filter "label=com.docker.compose.project" --format '{{.Image}}' | sort -u | xargs -I{} docker pull {}
 ```
 
 **Cleanup task** - keep the 4 newest images per repository and remove older ones
 (prevents disk filling up with superseded images):
 
 ```sh
-docker images --format '{{.Repository}} {{.ID}} {{.CreatedAt}}' | grep -E '^(ghcr\.io|lscr\.io)/' | sort -k1,1 -k3,3r | awk '{count[$1]++; if (count[$1] > 4) print $2}' | xargs -r docker rmi 2>/dev/null
+docker images --format '{{.Repository}} {{.ID}} {{.CreatedAt}}' | sort -k1,1 -k3,3r | awk '{count[$1]++; if (count[$1] > 4) print $2}' | xargs -r docker rmi 2>/dev/null
 ```
 
 Schedule the pull task before the cleanup task.
