@@ -19,6 +19,10 @@ _LOGGER = logging.getLogger(__name__)
 # How long the installed version may take to reach the target after the
 # install/upgrade request (or its timeout).
 INSTALL_CONFIRM_SECONDS = 600
+# After a project build request times out, poll this often (seconds) and this
+# many times for the rebuild to finish: 10 minutes in all.
+BUILD_WAIT_INTERVAL = 10
+BUILD_WAIT_ATTEMPTS = 60
 
 __all__ = ["SynologyApiError", "SynologyClient", "SynologyConnectionError"]
 
@@ -718,12 +722,53 @@ class SynologyClient:
         Synology may assign hash-prefixed names. The second normalizes names
         back to those declared in the compose file.
         """
-        result = await self._compound_project_request("build", {"id": project_id})
+        try:
+            result = await self._compound_project_request("build", {"id": project_id})
+        except Exception as err:
+            # A build that recreates containers can outlast the library's 60 s
+            # request timeout while DSM keeps going: wait for the result
+            # instead of reporting a failure.
+            if not _timed_out(err):
+                raise
+            await self._wait_for_project_build(project_id)
+            result = {}
         try:
             await self._compound_project_request("build", {"id": project_id})
         except Exception:
             _LOGGER.debug("Second build (name normalization) failed", exc_info=True)
         return result
+
+    async def _wait_for_project_build(self, project_id: str) -> None:
+        """Wait until a project rebuilt after its build request timed out.
+
+        Done means the project is running and each of its running containers
+        uses the image on disk for its tag: the same check that update
+        detection makes, so the project shows "up to date" afterwards.
+        """
+        name = project_id
+        for attempt in range(BUILD_WAIT_ATTEMPTS):
+            await asyncio.sleep(BUILD_WAIT_INTERVAL)
+            try:
+                project = (await self._list_projects()).get(project_id)
+                if not isinstance(project, dict):
+                    # Also while the build has the project torn down; poll on.
+                    continue
+                name = project.get("name", project_id)
+                if str(project.get("status", "")).lower() != "running":
+                    continue
+                containers = [c for c in await self.get_containers() if c.project_name == name]
+                if containers and not any(c.update_available for c in containers):
+                    _LOGGER.debug("Project %s build finished after the timeout", name)
+                    return
+            except Exception as err:
+                _LOGGER.debug(
+                    "Project %s build poll %d failed: %s", name, attempt + 1, _err_detail(err)
+                )
+        raise RuntimeError(
+            f"The build of project {name} did not finish within "
+            f"{BUILD_WAIT_ATTEMPTS * BUILD_WAIT_INTERVAL // 60} minutes; "
+            "check it in Container Manager"
+        )
 
     async def _get_project_containers(self, project_name: str) -> list[str]:
         """Get container names belonging to a compose project."""
