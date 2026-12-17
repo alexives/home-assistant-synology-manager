@@ -639,6 +639,75 @@ class TestDockerWrites:
         assert [c["method"] for c in self._project_calls(transport)] == ["build", "build"]
         assert not transport.sent("SYNO.Docker.Image", "pull_start")
 
+    def _timeout_client(self, *, rebuilt_after: int | None, first_error=None):
+        """A project whose first build times out; containers run the new image
+        after ``rebuilt_after`` image-list reads (None: never)."""
+        builds = []
+
+        def entry(params, _kwargs):
+            inner = json.loads(params["compound"])[0]
+            if inner["api"] == "SYNO.Core.Package":
+                return CM_RUNNING
+            builds.append(inner["method"])
+            if len(builds) == 1:
+                raise first_error or request_error(TimeoutError())
+            return compound({"success": True, "data": {}})
+
+        reads = []
+
+        def containers(_params, _kwargs):
+            reads.append(1)
+            image_id = "new" if rebuilt_after is not None and len(reads) > rebuilt_after else "old"
+            return ok(
+                {
+                    "containers": [
+                        {
+                            "name": "web",
+                            "image": "nginx:1.27",
+                            "status": "running",
+                            "ImageID": image_id,
+                            "Labels": {"com.docker.compose.project": "site"},
+                        }
+                    ]
+                }
+            )
+
+        client, transport = make_client(
+            {
+                ("SYNO.Entry.Request", "request"): entry,
+                ("SYNO.Docker.Container", "list"): containers,
+                ("SYNO.Docker.Project", "list"): ok(
+                    {"pid-1": {"name": "site", "status": "RUNNING"}}
+                ),
+                ("SYNO.Docker.Image", "list"): ok(
+                    {"images": [{"repository": "nginx", "id": "new", "tags": ["1.27"]}]}
+                ),
+            }
+        )
+        return client, transport, builds
+
+    async def test_build_timeout_waits_for_the_rebuild(self, no_sleep):
+        client, _transport, builds = self._timeout_client(rebuilt_after=2)
+        await client.update_project("pid-1")
+        # Two polls still saw the old image, the third the new one; then the
+        # name-normalizing second build.
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 3
+
+    async def test_build_timeout_fails_when_the_rebuild_never_finishes(self):
+        client, _transport, builds = self._timeout_client(rebuilt_after=None)
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_error_other_than_timeout_still_raises(self):
+        client, _transport, builds = self._timeout_client(
+            rebuilt_after=0, first_error=SynologyApiError("SYNO.Entry.Request", "request", 117)
+        )
+        with pytest.raises(SynologyApiError):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
     async def test_update_standalone_container_recreates_it(self):
         client, transport = self._client(compound({"success": True, "data": {}}))
         await client.update_container("solo", "lscr.io/org/solo:1")
