@@ -346,7 +346,6 @@ class SynologyProjectUpdateEntity(SynologyManagerEntity, UpdateEntity):
             f"Updating project {self.title}",
             self.coordinator.client.update_project,
             pu.project_id,
-            pu.images,
         )
         await self.coordinator.async_request_refresh()
 
