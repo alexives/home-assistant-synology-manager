@@ -802,11 +802,19 @@ class SynologyClient:
         for its tag (compared by image ID only: DSM's ``upgradable`` flag
         tracks the registry, which a rebuild from disk never clears). A failed
         read counts as not done yet.
+
+        At the end of the wait, a service that ran before the build but not
+        now (removed from the compose file, or not starting) no longer blocks:
+        if the latest poll saw everything else done, the build counts as done
+        with a warning. Checked only then, so a slow rebuild never ends the
+        wait early.
         """
         name = project_id
         last_err: Exception | None = None
+        missing: set[str] = set()
         for attempt in range(BUILD_WAIT_ATTEMPTS):
             await asyncio.sleep(BUILD_WAIT_INTERVAL)
+            missing = set()
             try:
                 project = (await self._list_projects()).get(project_id)
                 # Only the latest poll's failure explains a timeout; a read
@@ -830,9 +838,10 @@ class SynologyClient:
                     or ctr.get("name", "")
                     for ctr in running
                 }
-                if not running or not services <= running_services:
+                if not running or not all(_runs_local_image(ctr, images) for ctr in running):
                     continue
-                if all(_runs_local_image(ctr, images) for ctr in running):
+                missing = services - running_services
+                if not missing:
                     _LOGGER.debug("Project %s build finished after the timeout", name)
                     return
             except Exception as err:
@@ -840,6 +849,14 @@ class SynologyClient:
                 _LOGGER.debug(
                     "Project %s build poll %d failed: %s", name, attempt + 1, _err_detail(err)
                 )
+        if missing:
+            _LOGGER.warning(
+                "Project %s rebuilt, but these services did not come back within %d minutes: %s",
+                name,
+                BUILD_WAIT_ATTEMPTS * BUILD_WAIT_INTERVAL // 60,
+                ", ".join(sorted(missing)),
+            )
+            return
         message = (
             f"The build of project {name} did not finish within "
             f"{BUILD_WAIT_ATTEMPTS * BUILD_WAIT_INTERVAL // 60} minutes; "

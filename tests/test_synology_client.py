@@ -828,6 +828,27 @@ class TestDockerWrites:
         assert exc.value.__cause__ is None
         assert "last check failed" not in str(exc.value)
 
+    async def test_build_timeout_accepts_a_removed_service_at_the_end(self, no_sleep, caplog):
+        # db was dropped from the compose file: it never comes back, but the
+        # wait doesn't end early for it, and at the end the update counts.
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]], before=before
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 60
+        assert "did not come back within 10 minutes: db" in caplog.text
+
+    async def test_build_timeout_missing_service_on_old_image_still_fails(self, no_sleep):
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "old")]], before=before
+        )
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
     async def test_build_timeout_of_a_stopped_project(self, no_sleep):
         # Nothing ran before the update, so no service is required; the
         # project running on the local image is enough.
