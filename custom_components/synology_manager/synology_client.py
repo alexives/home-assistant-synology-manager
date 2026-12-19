@@ -23,6 +23,11 @@ INSTALL_CONFIRM_SECONDS = 600
 # many times for the rebuild to finish: 10 minutes in all.
 BUILD_WAIT_INTERVAL = 10
 BUILD_WAIT_ATTEMPTS = 60
+# Polls in a row that must see the same services gone before the end of the
+# wait accepts a build without them.
+BUILD_GONE_STABLE_POLLS = 3
+# Polls in a row that must see the build done.
+BUILD_DONE_POLLS = 2
 
 __all__ = ["SynologyApiError", "SynologyClient", "SynologyConnectionError"]
 
@@ -84,10 +89,31 @@ def _timed_out(err: BaseException) -> bool:
     return any(isinstance(exc, asyncio.TimeoutError) for exc in _iter_exc_chain(err))
 
 
+def _split_image(image: str) -> tuple[str, str]:
+    """Split an image reference into repository and tag.
+
+    The tag follows the last ":" unless that ":" belongs to a registry port
+    (``host:5000/img``); no tag means ``latest``. A digest reference
+    (``img@sha256:...``) keeps the digest as its tag, so ``repo:tag`` matches
+    no local image tag.
+    """
+    if "@" in image:
+        repo, _, digest = image.partition("@")
+        return repo, digest
+    repo, sep, tag = image.rpartition(":")
+    if not sep or "/" in tag:
+        return image, "latest"
+    return repo, tag
+
+
+def _service_of(ctr: dict) -> str:
+    """A container's compose service, or its name when it has no service label."""
+    return (ctr.get("Labels") or {}).get("com.docker.compose.service", "") or ctr.get("name", "")
+
+
 def _runs_local_image(ctr: dict, images: dict[str, dict]) -> bool:
     """True unless the image on disk for the container's tag has another ID."""
-    image = ctr.get("image", "")
-    repo, _, tag = image.rpartition(":") if ":" in image else (image, "", "latest")
+    repo, tag = _split_image(ctr.get("image", ""))
     local_id = images.get(f"{repo}:{tag}", {}).get("image_id", "")
     container_id = ctr.get("ImageID", "")
     return not (local_id and container_id and local_id != container_id)
@@ -595,10 +621,8 @@ class SynologyClient:
         containers = []
         for ctr, project, service in parsed:
             image = ctr.get("image", "")
-            repo = image.split(":")[0] if ":" in image else image
-            tag = image.split(":")[-1] if ":" in image else "latest"
-            image_key = f"{repo}:{tag}"
-            info = image_info.get(image_key, {})
+            repo, tag = _split_image(image)
+            info = image_info.get(f"{repo}:{tag}", {})
             update_available = bool(info.get("upgradable"))
 
             if not update_available:
@@ -606,6 +630,15 @@ class SynologyClient:
                 container_image_id = ctr.get("ImageID", "")
                 if local_image_id and container_image_id and local_image_id != container_image_id:
                     update_available = True
+
+            if "@" in image:
+                # Pinned by digest: show it short, like the image IDs, after
+                # the tag when the reference has one (org/app:1@sha256:...).
+                name_part = image.partition("@")[0]
+                name_repo, name_tag = _split_image(name_part)
+                tag = (
+                    (name_tag if name_repo != name_part else "") + "@" + tag.rpartition(":")[2][:12]
+                )
 
             if update_available:
                 local_short = ctr.get("ImageID", "")[-12:]
@@ -740,7 +773,7 @@ class SynologyClient:
         Synology may assign hash-prefixed names. The second normalizes names
         back to those declared in the compose file.
         """
-        services = await self._project_services(project_id)
+        services, old_ids = await self._project_snapshot(project_id)
         try:
             result = await self._compound_project_request("build", {"id": project_id})
         except Exception as err:
@@ -749,7 +782,7 @@ class SynologyClient:
             # instead of reporting a failure.
             if not _timed_out(err):
                 raise
-            await self._wait_for_project_build(project_id, services)
+            await self._wait_for_project_build(project_id, services, old_ids)
             result = {}
         try:
             await self._compound_project_request("build", {"id": project_id})
@@ -757,30 +790,33 @@ class SynologyClient:
             _LOGGER.debug("Second build (name normalization) failed", exc_info=True)
         return result
 
-    async def _project_services(self, project_id: str) -> set[str]:
-        """Compose services of a project's running containers, before a build.
+    async def _project_snapshot(self, project_id: str) -> tuple[set[str], set[str]]:
+        """A project before a build: its running services and all container ids.
 
-        Best effort: an empty set lets the post-timeout wait accept any
-        running container set.
+        Best effort: empty sets let the post-timeout wait accept any running
+        container set.
         """
         try:
             project = (await self._list_projects()).get(project_id)
             if not isinstance(project, dict):
-                return set()
+                return set(), set()
             name = project.get("name", project_id)
-            return {
-                labels.get("com.docker.compose.service", "") or ctr.get("name", "")
+            containers = [
+                ctr
                 for ctr in await self._list_containers()
-                if ctr.get("status") == "running"
-                and (labels := ctr.get("Labels") or {}).get("com.docker.compose.project") == name
-            }
+                if (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
+            ]
         except Exception as err:
             _LOGGER.debug(
-                "Reading the services of project %s failed: %s", project_id, _err_detail(err)
+                "Reading the containers of project %s failed: %s", project_id, _err_detail(err)
             )
-            return set()
+            return set(), set()
+        services = {_service_of(ctr) for ctr in containers if ctr.get("status") == "running"}
+        return services, {str(ctr["id"]) for ctr in containers if ctr.get("id")}
 
-    async def _wait_for_project_build(self, project_id: str, services: set[str]) -> None:
+    async def _wait_for_project_build(
+        self, project_id: str, services: set[str], old_ids: set[str]
+    ) -> None:
         """Wait until a project rebuilt after its build request timed out.
 
         Done means the project is running, every service that ran before the
@@ -788,11 +824,31 @@ class SynologyClient:
         for its tag (compared by image ID only: DSM's ``upgradable`` flag
         tracks the registry, which a rebuild from disk never clears). A failed
         read counts as not done yet.
+
+        At the end of the wait, a service that ran before the build and now
+        has no container, or only one from before the build that no longer
+        runs, was removed from the compose file (a build gives every service
+        it still declares a new container): if the
+        last polls all saw everything else done with the same services gone,
+        the build counts as done with a warning. Checked only then, and only
+        when stable, so a slow rebuild never ends the wait early. A service
+        whose new container exists but doesn't run (the new image doesn't
+        start) still fails the update; a container that was there before the
+        build (``old_ids``, e.g. the orphan of a removed service) doesn't count.
+        Done needs two polls in a row, so a crash-looping container caught in
+        a short ``running`` window doesn't pass.
         """
         name = project_id
         last_err: Exception | None = None
+        # Per poll: the services gone when everything else was done, else None.
+        gone_by_poll: list[frozenset[str] | None] = []
+        stuck: dict[str, str] = {}
+        done_polls = 0
         for attempt in range(BUILD_WAIT_ATTEMPTS):
             await asyncio.sleep(BUILD_WAIT_INTERVAL)
+            gone_by_poll.append(None)
+            stuck = {}
+            done = False
             try:
                 project = (await self._list_projects()).get(project_id)
                 # Only the latest poll's failure explains a timeout; a read
@@ -805,27 +861,59 @@ class SynologyClient:
                 if str(project.get("status", "")).lower() != "running":
                     continue
                 images = await self._list_images()
-                running = [
+                containers = [
                     ctr
                     for ctr in await self._list_containers()
-                    if ctr.get("status") == "running"
-                    and (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
+                    if (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
                 ]
-                running_services = {
-                    (ctr.get("Labels") or {}).get("com.docker.compose.service", "")
-                    or ctr.get("name", "")
-                    for ctr in running
+                running = [ctr for ctr in containers if ctr.get("status") == "running"]
+                running_services = {_service_of(ctr) for ctr in running}
+                missing = services - running_services
+                # New containers of missing services that don't run; recorded
+                # before the checks below so the error can name them.
+                stuck = {
+                    _service_of(ctr): str(ctr.get("status", "unknown"))
+                    for ctr in containers
+                    if _service_of(ctr) in missing and str(ctr.get("id", "")) not in old_ids
                 }
-                if not running or not services <= running_services:
+                if not running or not all(_runs_local_image(ctr, images) for ctr in running):
                     continue
-                if all(_runs_local_image(ctr, images) for ctr in running):
-                    _LOGGER.debug("Project %s build finished after the timeout", name)
-                    return
+                if not missing:
+                    # No continue here: the check after the try must run.
+                    done = True
+                else:
+                    gone_by_poll[-1] = frozenset(missing - set(stuck))
             except Exception as err:
                 last_err = err
                 _LOGGER.debug(
                     "Project %s build poll %d failed: %s", name, attempt + 1, _err_detail(err)
                 )
+            finally:
+                # Also on an early continue, so a poll that wasn't done resets it.
+                done_polls = done_polls + 1 if done else 0
+            if done_polls >= BUILD_DONE_POLLS:
+                _LOGGER.debug("Project %s build finished after the timeout", name)
+                return
+        last = gone_by_poll[-BUILD_GONE_STABLE_POLLS:]
+        if (
+            not stuck
+            and len(last) == BUILD_GONE_STABLE_POLLS
+            and last[0]
+            and all(gone == last[0] for gone in last)
+        ):
+            _LOGGER.warning(
+                "Project %s rebuilt without these services, which have no new container "
+                "(removed from the compose file?): %s",
+                name,
+                ", ".join(sorted(last[0])),
+            )
+            return
+        if stuck:
+            raise RuntimeError(
+                f"Project {name} rebuilt, but these services did not start: "
+                + ", ".join(f"{svc} ({status})" for svc, status in sorted(stuck.items()))
+                + "; check them in Container Manager"
+            )
         message = (
             f"The build of project {name} did not finish within "
             f"{BUILD_WAIT_ATTEMPTS * BUILD_WAIT_INTERVAL // 60} minutes; "
@@ -1472,8 +1560,8 @@ class SynologyClient:
         if project_id:
             await self._build_project(project_id)
         else:
-            repo = image.split(":")[0] if ":" in image else image
-            tag = image.split(":")[-1] if ":" in image else "latest"
+            repo, tag = _split_image(image)
+            ref = image if "@" in image else f"{repo}:{tag}"
             await self._container_action("stop", container_name)
             await self._api.write(
                 "SYNO.Docker.Container",
@@ -1484,7 +1572,7 @@ class SynologyClient:
             await self._api.write(
                 "SYNO.Docker.Container",
                 "create",
-                {"name": container_name, "image": f"{repo}:{tag}", "is_run_instantly": True},
+                {"name": container_name, "image": ref, "is_run_instantly": True},
                 version=1,
             )
 

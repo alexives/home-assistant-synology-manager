@@ -22,6 +22,7 @@ from custom_components.synology_manager.synology_client import (
     UnmetDependency,
     _err_detail,
     _outdated_dependencies,
+    _split_image,
 )
 
 
@@ -488,6 +489,21 @@ class TestPackages:
         ]
 
 
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ("nginx", ("nginx", "latest")),
+        ("nginx:1.27", ("nginx", "1.27")),
+        ("ghcr.io/org/app:v2", ("ghcr.io/org/app", "v2")),
+        ("host:5000/org/app", ("host:5000/org/app", "latest")),
+        ("host:5000/org/app:1", ("host:5000/org/app", "1")),
+        ("nginx@sha256:abc", ("nginx", "sha256:abc")),
+    ],
+)
+def test_split_image(image, expected):
+    assert _split_image(image) == expected
+
+
 class TestContainers:
     IMAGES: ClassVar[dict] = ok(
         {
@@ -553,6 +569,41 @@ class TestContainers:
         assert containers["site-web-1"].project_name == "site"
         params, _ = transport.sent("SYNO.Docker.Container", "list")[0]
         assert params == {"limit": -1, "offset": 0, "type": "all"}
+
+    async def test_update_detection_with_registry_port(self):
+        client, _ = self._client(
+            [
+                {
+                    "name": "app",
+                    "image": "host:5000/org/app:1",
+                    "status": "running",
+                    "ImageID": "sha256:old",
+                }
+            ],
+            images=ok(
+                {"images": [{"repository": "host:5000/org/app", "tags": ["1"], "id": "sha256:new"}]}
+            ),
+        )
+        [ctr] = await client.get_containers()
+        assert ctr.update_available is True
+        assert ctr.latest_version == "1 (sha256:new)"
+
+    async def test_digest_shows_short(self):
+        digest = "sha256:" + "0123456789ab" + "f" * 52
+        client, _ = self._client(
+            [{"name": "app", "image": f"org/app@{digest}", "status": "running", "ImageID": "x"}]
+        )
+        [ctr] = await client.get_containers()
+        assert ctr.update_available is False
+        assert ctr.installed_version == "@0123456789ab"
+
+    async def test_digest_with_tag_shows_both(self):
+        digest = "sha256:" + "0123456789ab" + "f" * 52
+        client, _ = self._client(
+            [{"name": "app", "image": f"org/app:1@{digest}", "status": "running", "ImageID": "x"}]
+        )
+        [ctr] = await client.get_containers()
+        assert ctr.installed_version == "1@0123456789ab"
 
     async def test_image_list_failure_does_not_crash(self):
         client, _ = self._client(
@@ -646,6 +697,7 @@ class TestDockerWrites:
     @staticmethod
     def _ctr(service, image_id, *, name=None, status="running"):
         return {
+            "id": f"{service}-{image_id}",
             "name": name or service,
             "image": "nginx:1.27",
             "status": status,
@@ -701,10 +753,10 @@ class TestDockerWrites:
         old, new = [self._ctr("web", "old")], [self._ctr("web", "new")]
         client, _transport, builds = self._timeout_client([old, old, new])
         await client.update_project("pid-1")
-        # Two polls still saw the old image, the third the new one; then the
-        # name-normalizing second build.
+        # Two polls still saw the old image, the third and fourth the new one
+        # (done needs two polls in a row); then the name-normalizing build.
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 3
+        assert no_sleep.await_count == 4
 
     async def test_build_timeout_bare_timeout_error(self, no_sleep):
         client, _transport, builds = self._timeout_client(
@@ -712,7 +764,7 @@ class TestDockerWrites:
         )
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 1
+        assert no_sleep.await_count == 2
 
     async def test_build_timeout_ignores_dsm_upgradable_flag(self, no_sleep):
         # DSM still reports a newer image in the registry; the rebuild from
@@ -729,7 +781,7 @@ class TestDockerWrites:
         )
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 1
+        assert no_sleep.await_count == 2
 
     async def test_build_timeout_waits_for_every_service(self, no_sleep):
         before = [self._ctr("web", "old"), self._ctr("db", "old")]
@@ -738,7 +790,7 @@ class TestDockerWrites:
         client, _transport, builds = self._timeout_client([half, half, done], before=before)
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 3
+        assert no_sleep.await_count == 4
 
     async def test_build_timeout_image_list_failure_is_not_done(self, no_sleep):
         calls = []
@@ -754,7 +806,7 @@ class TestDockerWrites:
         )
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 3
+        assert no_sleep.await_count == 4
 
     async def test_build_timeout_fails_when_the_rebuild_never_finishes(self, no_sleep):
         client, _transport, builds = self._timeout_client([[self._ctr("web", "old")]])
@@ -794,6 +846,111 @@ class TestDockerWrites:
         assert exc.value.__cause__ is None
         assert "last check failed" not in str(exc.value)
 
+    async def test_build_timeout_accepts_a_removed_service_at_the_end(self, no_sleep, caplog):
+        # db was dropped from the compose file: it never comes back, but the
+        # wait doesn't end early for it, and at the end the update counts.
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]], before=before
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 60
+        assert "which have no new container (removed from the compose file?): db" in caplog.text
+
+    async def test_build_timeout_service_that_does_not_start_fails(self, no_sleep):
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new"), self._ctr("db", "new", status="exited")]], before=before
+        )
+        with pytest.raises(RuntimeError, match=r"did not start: db \(exited\)"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_service_in_recreation_at_the_end_fails(self, no_sleep):
+        # db had no container on poll 58, a "created" one on 59 and none on
+        # 60: not stable, so the end of the wait doesn't accept it.
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        web = self._ctr("web", "new")
+        polls = [[web]] * 58 + [[web, self._ctr("db", "new", status="created")], [web]]
+        client, _transport, builds = self._timeout_client(polls, before=before)
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_gone_service_then_failed_last_poll_fails(self, no_sleep):
+        calls = []
+
+        def images(_params, _kwargs):
+            calls.append(1)
+            if len(calls) == 60:
+                raise SynologyApiError("SYNO.Docker.Image", "list", 117)
+            return ok({"images": [{"repository": "nginx", "id": "new", "tags": ["1.27"]}]})
+
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]], before=before, images=images
+        )
+        with pytest.raises(RuntimeError, match="last check failed"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_gone_service_then_stopped_project_fails(self, no_sleep):
+        reads = []
+
+        def projects(_params, _kwargs):
+            reads.append(1)
+            # One read before the build, then one per poll: the last is poll 60.
+            status = "STOPPED" if len(reads) == 61 else "RUNNING"
+            return ok({"pid-1": {"name": "site", "status": status}})
+
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, transport, builds = self._timeout_client([[self._ctr("web", "new")]], before=before)
+        transport.routes[("SYNO.Docker.Project", "list")] = projects
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_orphan_of_a_removed_service_is_not_stuck(self, no_sleep):
+        # db left the compose file; DSM keeps its old container, exited. That
+        # container predates the build, so db counts as removed, not stuck.
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new"), self._ctr("db", "old", status="exited")]], before=before
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 60
+
+    async def test_build_timeout_crash_loop_seen_running_once_fails(self, no_sleep):
+        up = [self._ctr("web", "new")]
+        down = [self._ctr("web", "new", status="restarting")]
+        # Running on single polls only; the last state repeats to the end.
+        client, _transport, builds = self._timeout_client([up, down, up, down, up, down])
+        with pytest.raises(RuntimeError, match=r"did not start: web \(restarting\)"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_missing_service_on_old_image_still_fails(self, no_sleep):
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "old")]], before=before
+        )
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_of_a_stopped_project(self, no_sleep):
+        # Nothing ran before the update, so no service is required; the
+        # project running on the local image is enough.
+        before = [self._ctr("web", "old", status="exited")]
+        client, _transport, builds = self._timeout_client(
+            [[], [self._ctr("web", "new")]], before=before
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 3
+
     async def test_build_error_other_than_timeout_still_raises(self):
         client, _transport, builds = self._timeout_client(
             [], first_error=SynologyApiError("SYNO.Entry.Request", "request", 117)
@@ -801,6 +958,18 @@ class TestDockerWrites:
         with pytest.raises(SynologyApiError):
             await client.update_project("pid-1")
         assert builds == ["build"]
+
+    async def test_update_standalone_container_with_registry_port(self):
+        client, transport = self._client(compound({"success": True, "data": {}}))
+        await client.update_container("solo", "host:5000/org/solo:1")
+        create = transport.sent("SYNO.Docker.Container", "create")[0][0]
+        assert create["image"] == "host:5000/org/solo:1"
+
+    async def test_update_standalone_container_pinned_by_digest(self):
+        client, transport = self._client(compound({"success": True, "data": {}}))
+        await client.update_container("solo", "org/solo:1@sha256:abc")
+        create = transport.sent("SYNO.Docker.Container", "create")[0][0]
+        assert create["image"] == "org/solo:1@sha256:abc"
 
     async def test_update_standalone_container_recreates_it(self):
         client, transport = self._client(compound({"success": True, "data": {}}))
