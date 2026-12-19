@@ -19,6 +19,10 @@ _LOGGER = logging.getLogger(__name__)
 # How long the installed version may take to reach the target after the
 # install/upgrade request (or its timeout).
 INSTALL_CONFIRM_SECONDS = 600
+# After a project build request times out, poll this often (seconds) and this
+# many times for the rebuild to finish: 10 minutes in all.
+BUILD_WAIT_INTERVAL = 10
+BUILD_WAIT_ATTEMPTS = 60
 
 __all__ = ["SynologyApiError", "SynologyClient", "SynologyConnectionError"]
 
@@ -78,6 +82,15 @@ def _connection_dropped(err: BaseException) -> bool:
 def _timed_out(err: BaseException) -> bool:
     """True when the request got no answer in time (DSM may still apply it)."""
     return any(isinstance(exc, asyncio.TimeoutError) for exc in _iter_exc_chain(err))
+
+
+def _runs_local_image(ctr: dict, images: dict[str, dict]) -> bool:
+    """True unless the image on disk for the container's tag has another ID."""
+    image = ctr.get("image", "")
+    repo, _, tag = image.rpartition(":") if ":" in image else (image, "", "latest")
+    local_id = images.get(f"{repo}:{tag}", {}).get("image_id", "")
+    container_id = ctr.get("ImageID", "")
+    return not (local_id and container_id and local_id != container_id)
 
 
 @dataclass
@@ -523,6 +536,30 @@ class SynologyClient:
         data = result.get("data", {})
         return data if isinstance(data, dict) else {}
 
+    async def _list_images(self) -> dict[str, dict]:
+        """``SYNO.Docker.Image`` ``list``: local images keyed ``repo:tag``.
+
+        Each value has ``upgradable`` (DSM's registry check) and ``image_id``.
+        Raises when the list fails.
+        """
+        images = await self._api.read(
+            "SYNO.Docker.Image", "list", {"limit": -1, "offset": 0, "show_dsm": False}
+        )
+        image_info: dict[str, dict] = {}
+        for img in images.get("data", {}).get("images", []):
+            if not isinstance(img, dict):
+                continue
+            repo = img.get("repository", "")
+            image_id = img.get("id", "")
+            for tag in img.get("tags", []):
+                if tag == "<none>":
+                    continue
+                image_info[f"{repo}:{tag}"] = {
+                    "upgradable": img.get("upgradable", False),
+                    "image_id": image_id,
+                }
+        return image_info
+
     async def get_containers(self) -> list[ContainerInfo]:
         """List all Docker containers with update status."""
         if not self.has_docker:
@@ -530,25 +567,10 @@ class SynologyClient:
 
         data = await self._list_containers()
 
-        image_info: dict[str, dict[str, str]] = {}
         try:
-            images = await self._api.read(
-                "SYNO.Docker.Image", "list", {"limit": -1, "offset": 0, "show_dsm": False}
-            )
-            img_data = images.get("data", {}).get("images", [])
-            for img in img_data:
-                if not isinstance(img, dict):
-                    continue
-                repo = img.get("repository", "")
-                image_id = img.get("id", "")
-                for tag in img.get("tags", []):
-                    if tag == "<none>":
-                        continue
-                    image_info[f"{repo}:{tag}"] = {
-                        "upgradable": img.get("upgradable", False),
-                        "image_id": image_id,
-                    }
+            image_info = await self._list_images()
         except Exception as err:
+            image_info = {}
             _LOGGER.warning(
                 "Image list failed, container update detection degraded: %s",
                 _err_detail(err),
@@ -712,18 +734,106 @@ class SynologyClient:
         return await self._compound_request("SYNO.Docker.Project", method, 1, params)
 
     async def _build_project(self, project_id: str) -> dict:
-        """Rebuild a compose project (pull new images, recreate containers).
+        """Rebuild a compose project (recreate containers from local images).
 
         Calls build twice: the first recreates containers with new images but
         Synology may assign hash-prefixed names. The second normalizes names
         back to those declared in the compose file.
         """
-        result = await self._compound_project_request("build", {"id": project_id})
+        services = await self._project_services(project_id)
+        try:
+            result = await self._compound_project_request("build", {"id": project_id})
+        except Exception as err:
+            # A build that recreates containers can outlast the library's 60 s
+            # request timeout while DSM keeps going: wait for the result
+            # instead of reporting a failure.
+            if not _timed_out(err):
+                raise
+            await self._wait_for_project_build(project_id, services)
+            result = {}
         try:
             await self._compound_project_request("build", {"id": project_id})
         except Exception:
             _LOGGER.debug("Second build (name normalization) failed", exc_info=True)
         return result
+
+    async def _project_services(self, project_id: str) -> set[str]:
+        """Compose services of a project's running containers, before a build.
+
+        Best effort: an empty set lets the post-timeout wait accept any
+        running container set.
+        """
+        try:
+            project = (await self._list_projects()).get(project_id)
+            if not isinstance(project, dict):
+                return set()
+            name = project.get("name", project_id)
+            return {
+                labels.get("com.docker.compose.service", "") or ctr.get("name", "")
+                for ctr in await self._list_containers()
+                if ctr.get("status") == "running"
+                and (labels := ctr.get("Labels") or {}).get("com.docker.compose.project") == name
+            }
+        except Exception as err:
+            _LOGGER.debug(
+                "Reading the services of project %s failed: %s", project_id, _err_detail(err)
+            )
+            return set()
+
+    async def _wait_for_project_build(self, project_id: str, services: set[str]) -> None:
+        """Wait until a project rebuilt after its build request timed out.
+
+        Done means the project is running, every service that ran before the
+        build runs again, and each running container uses the image on disk
+        for its tag (compared by image ID only: DSM's ``upgradable`` flag
+        tracks the registry, which a rebuild from disk never clears). A failed
+        read counts as not done yet.
+        """
+        name = project_id
+        last_err: Exception | None = None
+        for attempt in range(BUILD_WAIT_ATTEMPTS):
+            await asyncio.sleep(BUILD_WAIT_INTERVAL)
+            try:
+                project = (await self._list_projects()).get(project_id)
+                # Only the latest poll's failure explains a timeout; a read
+                # failure from an earlier poll would blame the wrong cause.
+                last_err = None
+                if not isinstance(project, dict):
+                    # Also while the build has the project torn down; poll on.
+                    continue
+                name = project.get("name", project_id)
+                if str(project.get("status", "")).lower() != "running":
+                    continue
+                images = await self._list_images()
+                running = [
+                    ctr
+                    for ctr in await self._list_containers()
+                    if ctr.get("status") == "running"
+                    and (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
+                ]
+                running_services = {
+                    (ctr.get("Labels") or {}).get("com.docker.compose.service", "")
+                    or ctr.get("name", "")
+                    for ctr in running
+                }
+                if not running or not services <= running_services:
+                    continue
+                if all(_runs_local_image(ctr, images) for ctr in running):
+                    _LOGGER.debug("Project %s build finished after the timeout", name)
+                    return
+            except Exception as err:
+                last_err = err
+                _LOGGER.debug(
+                    "Project %s build poll %d failed: %s", name, attempt + 1, _err_detail(err)
+                )
+        message = (
+            f"The build of project {name} did not finish within "
+            f"{BUILD_WAIT_ATTEMPTS * BUILD_WAIT_INTERVAL // 60} minutes; "
+            "check it in Container Manager"
+        )
+        if last_err is not None:
+            message += f" (last check failed: {_err_detail(last_err)})"
+        raise RuntimeError(message) from last_err
 
     async def _get_project_containers(self, project_name: str) -> list[str]:
         """Get container names belonging to a compose project."""

@@ -10,7 +10,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from synology_dsm.exceptions import SynologyDSMException, SynologyDSMRequestException
 
-from custom_components.synology_manager.api import SynologyApiError, compound_params
+from custom_components.synology_manager.api import (
+    SynologyApiError,
+    SynologyPermissionError,
+    compound_params,
+)
 from custom_components.synology_manager.synology_client import (
     DsmUpdateInfo,
     SynologyClient,
@@ -638,6 +642,165 @@ class TestDockerWrites:
         await client.update_container("web", "nginx:1.27")
         assert [c["method"] for c in self._project_calls(transport)] == ["build", "build"]
         assert not transport.sent("SYNO.Docker.Image", "pull_start")
+
+    @staticmethod
+    def _ctr(service, image_id, *, name=None, status="running"):
+        return {
+            "name": name or service,
+            "image": "nginx:1.27",
+            "status": status,
+            "ImageID": image_id,
+            "Labels": {
+                "com.docker.compose.project": "site",
+                "com.docker.compose.service": service,
+            },
+        }
+
+    def _timeout_client(
+        self, polls, *, before=None, first_error=None, images=None, project_status="RUNNING"
+    ):
+        """A project whose first build times out.
+
+        ``before`` is the container list before the build (default: one ``web``
+        on the old image); ``polls`` gives the list each wait poll sees, the
+        last one repeating. ``images`` answers the image list (a callable may
+        raise).
+        """
+        builds = []
+
+        def entry(params, _kwargs):
+            inner = json.loads(params["compound"])[0]
+            if inner["api"] == "SYNO.Core.Package":
+                return CM_RUNNING
+            builds.append(inner["method"])
+            if len(builds) == 1:
+                raise first_error or request_error(TimeoutError())
+            return compound({"success": True, "data": {}})
+
+        states = [before if before is not None else [self._ctr("web", "old")], *polls]
+        reads = []
+
+        def containers(_params, _kwargs):
+            reads.append(1)
+            return ok({"containers": states[min(len(reads), len(states)) - 1]})
+
+        client, transport = make_client(
+            {
+                ("SYNO.Entry.Request", "request"): entry,
+                ("SYNO.Docker.Container", "list"): containers,
+                ("SYNO.Docker.Project", "list"): ok(
+                    {"pid-1": {"name": "site", "status": project_status}}
+                ),
+                ("SYNO.Docker.Image", "list"): images
+                or ok({"images": [{"repository": "nginx", "id": "new", "tags": ["1.27"]}]}),
+            }
+        )
+        return client, transport, builds
+
+    async def test_build_timeout_waits_for_the_rebuild(self, no_sleep):
+        old, new = [self._ctr("web", "old")], [self._ctr("web", "new")]
+        client, _transport, builds = self._timeout_client([old, old, new])
+        await client.update_project("pid-1")
+        # Two polls still saw the old image, the third the new one; then the
+        # name-normalizing second build.
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 3
+
+    async def test_build_timeout_bare_timeout_error(self, no_sleep):
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]], first_error=TimeoutError()
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 1
+
+    async def test_build_timeout_ignores_dsm_upgradable_flag(self, no_sleep):
+        # DSM still reports a newer image in the registry; the rebuild from
+        # disk can't clear that, so only the image IDs decide.
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]],
+            images=ok(
+                {
+                    "images": [
+                        {"repository": "nginx", "id": "new", "tags": ["1.27"], "upgradable": True}
+                    ]
+                }
+            ),
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 1
+
+    async def test_build_timeout_waits_for_every_service(self, no_sleep):
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        half = [self._ctr("web", "new", name="1a2b_web")]  # db not recreated yet
+        done = [self._ctr("web", "new", name="1a2b_web"), self._ctr("db", "new")]
+        client, _transport, builds = self._timeout_client([half, half, done], before=before)
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 3
+
+    async def test_build_timeout_image_list_failure_is_not_done(self, no_sleep):
+        calls = []
+
+        def images(_params, _kwargs):
+            calls.append(1)
+            if len(calls) < 3:
+                raise SynologyApiError("SYNO.Docker.Image", "list", 117)
+            return ok({"images": [{"repository": "nginx", "id": "new", "tags": ["1.27"]}]})
+
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]], images=images
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 3
+
+    async def test_build_timeout_fails_when_the_rebuild_never_finishes(self, no_sleep):
+        client, _transport, builds = self._timeout_client([[self._ctr("web", "old")]])
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes") as exc:
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+        assert exc.value.__cause__ is None
+        assert "last check failed" not in str(exc.value)
+
+    async def test_build_timeout_failure_keeps_the_last_poll_error(self, no_sleep):
+        def images(_params, _kwargs):
+            raise SynologyPermissionError("SYNO.Docker.Image", "list", 105)
+
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]], images=images
+        )
+        with pytest.raises(RuntimeError, match="last check failed") as exc:
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+        assert isinstance(exc.value.__cause__, SynologyPermissionError)
+
+    async def test_build_timeout_failure_drops_an_earlier_poll_error(self, no_sleep):
+        calls = []
+
+        def images(_params, _kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise SynologyApiError("SYNO.Docker.Image", "list", 117)
+            return ok({"images": [{"repository": "nginx", "id": "new", "tags": ["1.27"]}]})
+
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "old")]], images=images
+        )
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes") as exc:
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+        assert exc.value.__cause__ is None
+        assert "last check failed" not in str(exc.value)
+
+    async def test_build_error_other_than_timeout_still_raises(self):
+        client, _transport, builds = self._timeout_client(
+            [], first_error=SynologyApiError("SYNO.Entry.Request", "request", 117)
+        )
+        with pytest.raises(SynologyApiError):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
 
     async def test_update_standalone_container_recreates_it(self):
         client, transport = self._client(compound({"success": True, "data": {}}))
