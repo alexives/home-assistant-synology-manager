@@ -776,6 +776,24 @@ class TestDockerWrites:
         assert builds == ["build"]
         assert isinstance(exc.value.__cause__, SynologyPermissionError)
 
+    async def test_build_timeout_failure_drops_an_earlier_poll_error(self, no_sleep):
+        calls = []
+
+        def images(_params, _kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise SynologyApiError("SYNO.Docker.Image", "list", 117)
+            return ok({"images": [{"repository": "nginx", "id": "new", "tags": ["1.27"]}]})
+
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "old")]], images=images
+        )
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes") as exc:
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+        assert exc.value.__cause__ is None
+        assert "last check failed" not in str(exc.value)
+
     async def test_build_error_other_than_timeout_still_raises(self):
         client, _transport, builds = self._timeout_client(
             [], first_error=SynologyApiError("SYNO.Entry.Request", "request", 117)

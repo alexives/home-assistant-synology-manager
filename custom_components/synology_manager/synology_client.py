@@ -795,6 +795,9 @@ class SynologyClient:
             await asyncio.sleep(BUILD_WAIT_INTERVAL)
             try:
                 project = (await self._list_projects()).get(project_id)
+                # Only the latest poll's failure explains a timeout; a read
+                # failure from an earlier poll would blame the wrong cause.
+                last_err = None
                 if not isinstance(project, dict):
                     # Also while the build has the project torn down; poll on.
                     continue
