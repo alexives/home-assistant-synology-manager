@@ -84,10 +84,26 @@ def _timed_out(err: BaseException) -> bool:
     return any(isinstance(exc, asyncio.TimeoutError) for exc in _iter_exc_chain(err))
 
 
+def _split_image(image: str) -> tuple[str, str]:
+    """Split an image reference into repository and tag.
+
+    The tag follows the last ":" unless that ":" belongs to a registry port
+    (``host:5000/img``); no tag means ``latest``. A digest reference
+    (``img@sha256:...``) keeps the digest as its tag, so ``repo:tag`` matches
+    no local image tag.
+    """
+    if "@" in image:
+        repo, _, digest = image.partition("@")
+        return repo, digest
+    repo, sep, tag = image.rpartition(":")
+    if not sep or "/" in tag:
+        return image, "latest"
+    return repo, tag
+
+
 def _runs_local_image(ctr: dict, images: dict[str, dict]) -> bool:
     """True unless the image on disk for the container's tag has another ID."""
-    image = ctr.get("image", "")
-    repo, _, tag = image.rpartition(":") if ":" in image else (image, "", "latest")
+    repo, tag = _split_image(ctr.get("image", ""))
     local_id = images.get(f"{repo}:{tag}", {}).get("image_id", "")
     container_id = ctr.get("ImageID", "")
     return not (local_id and container_id and local_id != container_id)
@@ -595,10 +611,8 @@ class SynologyClient:
         containers = []
         for ctr, project, service in parsed:
             image = ctr.get("image", "")
-            repo = image.split(":")[0] if ":" in image else image
-            tag = image.split(":")[-1] if ":" in image else "latest"
-            image_key = f"{repo}:{tag}"
-            info = image_info.get(image_key, {})
+            repo, tag = _split_image(image)
+            info = image_info.get(f"{repo}:{tag}", {})
             update_available = bool(info.get("upgradable"))
 
             if not update_available:
@@ -1472,8 +1486,8 @@ class SynologyClient:
         if project_id:
             await self._build_project(project_id)
         else:
-            repo = image.split(":")[0] if ":" in image else image
-            tag = image.split(":")[-1] if ":" in image else "latest"
+            repo, tag = _split_image(image)
+            ref = image if "@" in image else f"{repo}:{tag}"
             await self._container_action("stop", container_name)
             await self._api.write(
                 "SYNO.Docker.Container",
@@ -1484,7 +1498,7 @@ class SynologyClient:
             await self._api.write(
                 "SYNO.Docker.Container",
                 "create",
-                {"name": container_name, "image": f"{repo}:{tag}", "is_run_instantly": True},
+                {"name": container_name, "image": ref, "is_run_instantly": True},
                 version=1,
             )
 

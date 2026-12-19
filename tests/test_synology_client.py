@@ -22,6 +22,7 @@ from custom_components.synology_manager.synology_client import (
     UnmetDependency,
     _err_detail,
     _outdated_dependencies,
+    _split_image,
 )
 
 
@@ -488,6 +489,21 @@ class TestPackages:
         ]
 
 
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ("nginx", ("nginx", "latest")),
+        ("nginx:1.27", ("nginx", "1.27")),
+        ("ghcr.io/org/app:v2", ("ghcr.io/org/app", "v2")),
+        ("host:5000/org/app", ("host:5000/org/app", "latest")),
+        ("host:5000/org/app:1", ("host:5000/org/app", "1")),
+        ("nginx@sha256:abc", ("nginx", "sha256:abc")),
+    ],
+)
+def test_split_image(image, expected):
+    assert _split_image(image) == expected
+
+
 class TestContainers:
     IMAGES: ClassVar[dict] = ok(
         {
@@ -553,6 +569,24 @@ class TestContainers:
         assert containers["site-web-1"].project_name == "site"
         params, _ = transport.sent("SYNO.Docker.Container", "list")[0]
         assert params == {"limit": -1, "offset": 0, "type": "all"}
+
+    async def test_update_detection_with_registry_port(self):
+        client, _ = self._client(
+            [
+                {
+                    "name": "app",
+                    "image": "host:5000/org/app:1",
+                    "status": "running",
+                    "ImageID": "sha256:old",
+                }
+            ],
+            images=ok(
+                {"images": [{"repository": "host:5000/org/app", "tags": ["1"], "id": "sha256:new"}]}
+            ),
+        )
+        [ctr] = await client.get_containers()
+        assert ctr.update_available is True
+        assert ctr.latest_version == "1 (sha256:new)"
 
     async def test_image_list_failure_does_not_crash(self):
         client, _ = self._client(
@@ -794,6 +828,17 @@ class TestDockerWrites:
         assert exc.value.__cause__ is None
         assert "last check failed" not in str(exc.value)
 
+    async def test_build_timeout_of_a_stopped_project(self, no_sleep):
+        # Nothing ran before the update, so no service is required; the
+        # project running on the local image is enough.
+        before = [self._ctr("web", "old", status="exited")]
+        client, _transport, builds = self._timeout_client(
+            [[], [self._ctr("web", "new")]], before=before
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 2
+
     async def test_build_error_other_than_timeout_still_raises(self):
         client, _transport, builds = self._timeout_client(
             [], first_error=SynologyApiError("SYNO.Entry.Request", "request", 117)
@@ -801,6 +846,12 @@ class TestDockerWrites:
         with pytest.raises(SynologyApiError):
             await client.update_project("pid-1")
         assert builds == ["build"]
+
+    async def test_update_standalone_container_with_registry_port(self):
+        client, transport = self._client(compound({"success": True, "data": {}}))
+        await client.update_container("solo", "host:5000/org/solo:1")
+        create = transport.sent("SYNO.Docker.Container", "create")[0][0]
+        assert create["image"] == "host:5000/org/solo:1"
 
     async def test_update_standalone_container_recreates_it(self):
         client, transport = self._client(compound({"success": True, "data": {}}))
