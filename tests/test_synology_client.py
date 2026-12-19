@@ -588,6 +588,15 @@ class TestContainers:
         assert ctr.update_available is True
         assert ctr.latest_version == "1 (sha256:new)"
 
+    async def test_digest_shows_short(self):
+        digest = "sha256:" + "0123456789ab" + "f" * 52
+        client, _ = self._client(
+            [{"name": "app", "image": f"org/app@{digest}", "status": "running", "ImageID": "x"}]
+        )
+        [ctr] = await client.get_containers()
+        assert ctr.update_available is False
+        assert ctr.installed_version == "@0123456789ab"
+
     async def test_image_list_failure_does_not_crash(self):
         client, _ = self._client(
             [{"name": "nginx", "image": "nginx:latest", "status": "running", "ImageID": "x"}],
@@ -838,7 +847,62 @@ class TestDockerWrites:
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
         assert no_sleep.await_count == 60
-        assert "did not come back within 10 minutes: db" in caplog.text
+        assert (
+            "which have no container any more (removed from the compose file?): db" in caplog.text
+        )
+
+    async def test_build_timeout_service_that_does_not_start_fails(self, no_sleep):
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new"), self._ctr("db", "new", status="exited")]], before=before
+        )
+        with pytest.raises(RuntimeError, match=r"did not start: db \(exited\)"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_service_in_recreation_at_the_end_fails(self, no_sleep):
+        # db had no container on poll 58, a "created" one on 59 and none on
+        # 60: not stable, so the end of the wait doesn't accept it.
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        web = self._ctr("web", "new")
+        polls = [[web]] * 58 + [[web, self._ctr("db", "new", status="created")], [web]]
+        client, _transport, builds = self._timeout_client(polls, before=before)
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_gone_service_then_failed_last_poll_fails(self, no_sleep):
+        calls = []
+
+        def images(_params, _kwargs):
+            calls.append(1)
+            if len(calls) == 60:
+                raise SynologyApiError("SYNO.Docker.Image", "list", 117)
+            return ok({"images": [{"repository": "nginx", "id": "new", "tags": ["1.27"]}]})
+
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new")]], before=before, images=images
+        )
+        with pytest.raises(RuntimeError, match="last check failed"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
+    async def test_build_timeout_gone_service_then_stopped_project_fails(self, no_sleep):
+        reads = []
+
+        def projects(_params, _kwargs):
+            reads.append(1)
+            # One read before the build, then one per poll: the last is poll 60.
+            status = "STOPPED" if len(reads) == 61 else "RUNNING"
+            return ok({"pid-1": {"name": "site", "status": status}})
+
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, transport, builds = self._timeout_client([[self._ctr("web", "new")]], before=before)
+        transport.routes[("SYNO.Docker.Project", "list")] = projects
+        with pytest.raises(RuntimeError, match="did not finish within 10 minutes"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
 
     async def test_build_timeout_missing_service_on_old_image_still_fails(self, no_sleep):
         before = [self._ctr("web", "old"), self._ctr("db", "old")]
@@ -873,6 +937,12 @@ class TestDockerWrites:
         await client.update_container("solo", "host:5000/org/solo:1")
         create = transport.sent("SYNO.Docker.Container", "create")[0][0]
         assert create["image"] == "host:5000/org/solo:1"
+
+    async def test_update_standalone_container_pinned_by_digest(self):
+        client, transport = self._client(compound({"success": True, "data": {}}))
+        await client.update_container("solo", "org/solo:1@sha256:abc")
+        create = transport.sent("SYNO.Docker.Container", "create")[0][0]
+        assert create["image"] == "org/solo:1@sha256:abc"
 
     async def test_update_standalone_container_recreates_it(self):
         client, transport = self._client(compound({"success": True, "data": {}}))

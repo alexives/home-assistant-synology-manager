@@ -23,6 +23,9 @@ INSTALL_CONFIRM_SECONDS = 600
 # many times for the rebuild to finish: 10 minutes in all.
 BUILD_WAIT_INTERVAL = 10
 BUILD_WAIT_ATTEMPTS = 60
+# Polls in a row that must see the same services gone before the end of the
+# wait accepts a build without them.
+BUILD_GONE_STABLE_POLLS = 3
 
 __all__ = ["SynologyApiError", "SynologyClient", "SynologyConnectionError"]
 
@@ -99,6 +102,11 @@ def _split_image(image: str) -> tuple[str, str]:
     if not sep or "/" in tag:
         return image, "latest"
     return repo, tag
+
+
+def _service_of(ctr: dict) -> str:
+    """A container's compose service, or its name when it has no service label."""
+    return (ctr.get("Labels") or {}).get("com.docker.compose.service", "") or ctr.get("name", "")
 
 
 def _runs_local_image(ctr: dict, images: dict[str, dict]) -> bool:
@@ -621,6 +629,10 @@ class SynologyClient:
                 if local_image_id and container_image_id and local_image_id != container_image_id:
                     update_available = True
 
+            if "@" in image:
+                # Pinned by digest: show it short, like the image IDs.
+                tag = "@" + tag.rpartition(":")[2][:12]
+
             if update_available:
                 local_short = ctr.get("ImageID", "")[-12:]
                 local_image_id = info.get("image_id", "")
@@ -783,10 +795,10 @@ class SynologyClient:
                 return set()
             name = project.get("name", project_id)
             return {
-                labels.get("com.docker.compose.service", "") or ctr.get("name", "")
+                _service_of(ctr)
                 for ctr in await self._list_containers()
                 if ctr.get("status") == "running"
-                and (labels := ctr.get("Labels") or {}).get("com.docker.compose.project") == name
+                and (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
             }
         except Exception as err:
             _LOGGER.debug(
@@ -803,18 +815,23 @@ class SynologyClient:
         tracks the registry, which a rebuild from disk never clears). A failed
         read counts as not done yet.
 
-        At the end of the wait, a service that ran before the build but not
-        now (removed from the compose file, or not starting) no longer blocks:
-        if the latest poll saw everything else done, the build counts as done
-        with a warning. Checked only then, so a slow rebuild never ends the
-        wait early.
+        At the end of the wait, a service that ran before the build and now
+        has no container at all was removed from the compose file: if the
+        last polls all saw everything else done with the same services gone,
+        the build counts as done with a warning. Checked only then, and only
+        when stable, so a slow rebuild never ends the wait early. A service
+        whose container exists but doesn't run (the new image doesn't start)
+        still fails the update.
         """
         name = project_id
         last_err: Exception | None = None
-        missing: set[str] = set()
+        # Per poll: the services gone when everything else was done, else None.
+        gone_by_poll: list[frozenset[str] | None] = []
+        stuck: dict[str, str] = {}
         for attempt in range(BUILD_WAIT_ATTEMPTS):
             await asyncio.sleep(BUILD_WAIT_INTERVAL)
-            missing = set()
+            gone_by_poll.append(None)
+            stuck = {}
             try:
                 project = (await self._list_projects()).get(project_id)
                 # Only the latest poll's failure explains a timeout; a read
@@ -827,36 +844,50 @@ class SynologyClient:
                 if str(project.get("status", "")).lower() != "running":
                     continue
                 images = await self._list_images()
-                running = [
+                containers = [
                     ctr
                     for ctr in await self._list_containers()
-                    if ctr.get("status") == "running"
-                    and (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
+                    if (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
                 ]
-                running_services = {
-                    (ctr.get("Labels") or {}).get("com.docker.compose.service", "")
-                    or ctr.get("name", "")
-                    for ctr in running
-                }
+                running = [ctr for ctr in containers if ctr.get("status") == "running"]
+                running_services = {_service_of(ctr) for ctr in running}
                 if not running or not all(_runs_local_image(ctr, images) for ctr in running):
                     continue
                 missing = services - running_services
                 if not missing:
                     _LOGGER.debug("Project %s build finished after the timeout", name)
                     return
+                stuck = {
+                    _service_of(ctr): str(ctr.get("status", "unknown"))
+                    for ctr in containers
+                    if _service_of(ctr) in missing
+                }
+                gone_by_poll[-1] = frozenset(missing - set(stuck))
             except Exception as err:
                 last_err = err
                 _LOGGER.debug(
                     "Project %s build poll %d failed: %s", name, attempt + 1, _err_detail(err)
                 )
-        if missing:
+        last = gone_by_poll[-BUILD_GONE_STABLE_POLLS:]
+        if (
+            not stuck
+            and len(last) == BUILD_GONE_STABLE_POLLS
+            and last[0]
+            and all(gone == last[0] for gone in last)
+        ):
             _LOGGER.warning(
-                "Project %s rebuilt, but these services did not come back within %d minutes: %s",
+                "Project %s rebuilt without these services, which have no container "
+                "any more (removed from the compose file?): %s",
                 name,
-                BUILD_WAIT_ATTEMPTS * BUILD_WAIT_INTERVAL // 60,
-                ", ".join(sorted(missing)),
+                ", ".join(sorted(last[0])),
             )
             return
+        if stuck:
+            raise RuntimeError(
+                f"Project {name} rebuilt, but these services did not start: "
+                + ", ".join(f"{svc} ({status})" for svc, status in sorted(stuck.items()))
+                + "; check them in Container Manager"
+            )
         message = (
             f"The build of project {name} did not finish within "
             f"{BUILD_WAIT_ATTEMPTS * BUILD_WAIT_INTERVAL // 60} minutes; "
