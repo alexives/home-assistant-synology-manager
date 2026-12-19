@@ -856,9 +856,7 @@ class TestDockerWrites:
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
         assert no_sleep.await_count == 60
-        assert (
-            "which have no container any more (removed from the compose file?): db" in caplog.text
-        )
+        assert "which have no new container (removed from the compose file?): db" in caplog.text
 
     async def test_build_timeout_service_that_does_not_start_fails(self, no_sleep):
         before = [self._ctr("web", "old"), self._ctr("db", "old")]
@@ -927,7 +925,8 @@ class TestDockerWrites:
     async def test_build_timeout_crash_loop_seen_running_once_fails(self, no_sleep):
         up = [self._ctr("web", "new")]
         down = [self._ctr("web", "new", status="restarting")]
-        client, _transport, builds = self._timeout_client([up, down] * 30)
+        # Running on single polls only; the last state repeats to the end.
+        client, _transport, builds = self._timeout_client([up, down, up, down, up, down])
         with pytest.raises(RuntimeError, match=r"did not start: web \(restarting\)"):
             await client.update_project("pid-1")
         assert builds == ["build"]

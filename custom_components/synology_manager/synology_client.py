@@ -826,7 +826,9 @@ class SynologyClient:
         read counts as not done yet.
 
         At the end of the wait, a service that ran before the build and now
-        has no container at all was removed from the compose file: if the
+        has no container, or only one from before the build that no longer
+        runs, was removed from the compose file (a build gives every service
+        it still declares a new container): if the
         last polls all saw everything else done with the same services gone,
         the build counts as done with a warning. Checked only then, and only
         when stable, so a slow rebuild never ends the wait early. A service
@@ -900,8 +902,8 @@ class SynologyClient:
             and all(gone == last[0] for gone in last)
         ):
             _LOGGER.warning(
-                "Project %s rebuilt without these services, which have no container "
-                "any more (removed from the compose file?): %s",
+                "Project %s rebuilt without these services, which have no new container "
+                "(removed from the compose file?): %s",
                 name,
                 ", ".join(sorted(last[0])),
             )
