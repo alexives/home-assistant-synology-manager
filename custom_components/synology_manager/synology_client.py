@@ -26,6 +26,8 @@ BUILD_WAIT_ATTEMPTS = 60
 # Polls in a row that must see the same services gone before the end of the
 # wait accepts a build without them.
 BUILD_GONE_STABLE_POLLS = 3
+# Polls in a row that must see the build done.
+BUILD_DONE_POLLS = 2
 
 __all__ = ["SynologyApiError", "SynologyClient", "SynologyConnectionError"]
 
@@ -630,8 +632,13 @@ class SynologyClient:
                     update_available = True
 
             if "@" in image:
-                # Pinned by digest: show it short, like the image IDs.
-                tag = "@" + tag.rpartition(":")[2][:12]
+                # Pinned by digest: show it short, like the image IDs, after
+                # the tag when the reference has one (org/app:1@sha256:...).
+                name_part = image.partition("@")[0]
+                name_repo, name_tag = _split_image(name_part)
+                tag = (
+                    (name_tag if name_repo != name_part else "") + "@" + tag.rpartition(":")[2][:12]
+                )
 
             if update_available:
                 local_short = ctr.get("ImageID", "")[-12:]
@@ -766,7 +773,7 @@ class SynologyClient:
         Synology may assign hash-prefixed names. The second normalizes names
         back to those declared in the compose file.
         """
-        services = await self._project_services(project_id)
+        services, old_ids = await self._project_snapshot(project_id)
         try:
             result = await self._compound_project_request("build", {"id": project_id})
         except Exception as err:
@@ -775,7 +782,7 @@ class SynologyClient:
             # instead of reporting a failure.
             if not _timed_out(err):
                 raise
-            await self._wait_for_project_build(project_id, services)
+            await self._wait_for_project_build(project_id, services, old_ids)
             result = {}
         try:
             await self._compound_project_request("build", {"id": project_id})
@@ -783,30 +790,33 @@ class SynologyClient:
             _LOGGER.debug("Second build (name normalization) failed", exc_info=True)
         return result
 
-    async def _project_services(self, project_id: str) -> set[str]:
-        """Compose services of a project's running containers, before a build.
+    async def _project_snapshot(self, project_id: str) -> tuple[set[str], set[str]]:
+        """A project before a build: its running services and all container ids.
 
-        Best effort: an empty set lets the post-timeout wait accept any
-        running container set.
+        Best effort: empty sets let the post-timeout wait accept any running
+        container set.
         """
         try:
             project = (await self._list_projects()).get(project_id)
             if not isinstance(project, dict):
-                return set()
+                return set(), set()
             name = project.get("name", project_id)
-            return {
-                _service_of(ctr)
+            containers = [
+                ctr
                 for ctr in await self._list_containers()
-                if ctr.get("status") == "running"
-                and (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
-            }
+                if (ctr.get("Labels") or {}).get("com.docker.compose.project") == name
+            ]
         except Exception as err:
             _LOGGER.debug(
-                "Reading the services of project %s failed: %s", project_id, _err_detail(err)
+                "Reading the containers of project %s failed: %s", project_id, _err_detail(err)
             )
-            return set()
+            return set(), set()
+        services = {_service_of(ctr) for ctr in containers if ctr.get("status") == "running"}
+        return services, {str(ctr["id"]) for ctr in containers if ctr.get("id")}
 
-    async def _wait_for_project_build(self, project_id: str, services: set[str]) -> None:
+    async def _wait_for_project_build(
+        self, project_id: str, services: set[str], old_ids: set[str]
+    ) -> None:
         """Wait until a project rebuilt after its build request timed out.
 
         Done means the project is running, every service that ran before the
@@ -820,18 +830,23 @@ class SynologyClient:
         last polls all saw everything else done with the same services gone,
         the build counts as done with a warning. Checked only then, and only
         when stable, so a slow rebuild never ends the wait early. A service
-        whose container exists but doesn't run (the new image doesn't start)
-        still fails the update.
+        whose new container exists but doesn't run (the new image doesn't
+        start) still fails the update; a container that was there before the
+        build (``old_ids``, e.g. the orphan of a removed service) doesn't count.
+        Done needs two polls in a row, so a crash-looping container caught in
+        a short ``running`` window doesn't pass.
         """
         name = project_id
         last_err: Exception | None = None
         # Per poll: the services gone when everything else was done, else None.
         gone_by_poll: list[frozenset[str] | None] = []
         stuck: dict[str, str] = {}
+        done_polls = 0
         for attempt in range(BUILD_WAIT_ATTEMPTS):
             await asyncio.sleep(BUILD_WAIT_INTERVAL)
             gone_by_poll.append(None)
             stuck = {}
+            done = False
             try:
                 project = (await self._list_projects()).get(project_id)
                 # Only the latest poll's failure explains a timeout; a read
@@ -851,23 +866,32 @@ class SynologyClient:
                 ]
                 running = [ctr for ctr in containers if ctr.get("status") == "running"]
                 running_services = {_service_of(ctr) for ctr in running}
-                if not running or not all(_runs_local_image(ctr, images) for ctr in running):
-                    continue
                 missing = services - running_services
-                if not missing:
-                    _LOGGER.debug("Project %s build finished after the timeout", name)
-                    return
+                # New containers of missing services that don't run; recorded
+                # before the checks below so the error can name them.
                 stuck = {
                     _service_of(ctr): str(ctr.get("status", "unknown"))
                     for ctr in containers
-                    if _service_of(ctr) in missing
+                    if _service_of(ctr) in missing and str(ctr.get("id", "")) not in old_ids
                 }
-                gone_by_poll[-1] = frozenset(missing - set(stuck))
+                if not running or not all(_runs_local_image(ctr, images) for ctr in running):
+                    continue
+                if not missing:
+                    # No continue here: the check after the try must run.
+                    done = True
+                else:
+                    gone_by_poll[-1] = frozenset(missing - set(stuck))
             except Exception as err:
                 last_err = err
                 _LOGGER.debug(
                     "Project %s build poll %d failed: %s", name, attempt + 1, _err_detail(err)
                 )
+            finally:
+                # Also on an early continue, so a poll that wasn't done resets it.
+                done_polls = done_polls + 1 if done else 0
+            if done_polls >= BUILD_DONE_POLLS:
+                _LOGGER.debug("Project %s build finished after the timeout", name)
+                return
         last = gone_by_poll[-BUILD_GONE_STABLE_POLLS:]
         if (
             not stuck

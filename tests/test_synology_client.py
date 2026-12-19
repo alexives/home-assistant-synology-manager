@@ -597,6 +597,14 @@ class TestContainers:
         assert ctr.update_available is False
         assert ctr.installed_version == "@0123456789ab"
 
+    async def test_digest_with_tag_shows_both(self):
+        digest = "sha256:" + "0123456789ab" + "f" * 52
+        client, _ = self._client(
+            [{"name": "app", "image": f"org/app:1@{digest}", "status": "running", "ImageID": "x"}]
+        )
+        [ctr] = await client.get_containers()
+        assert ctr.installed_version == "1@0123456789ab"
+
     async def test_image_list_failure_does_not_crash(self):
         client, _ = self._client(
             [{"name": "nginx", "image": "nginx:latest", "status": "running", "ImageID": "x"}],
@@ -689,6 +697,7 @@ class TestDockerWrites:
     @staticmethod
     def _ctr(service, image_id, *, name=None, status="running"):
         return {
+            "id": f"{service}-{image_id}",
             "name": name or service,
             "image": "nginx:1.27",
             "status": status,
@@ -744,10 +753,10 @@ class TestDockerWrites:
         old, new = [self._ctr("web", "old")], [self._ctr("web", "new")]
         client, _transport, builds = self._timeout_client([old, old, new])
         await client.update_project("pid-1")
-        # Two polls still saw the old image, the third the new one; then the
-        # name-normalizing second build.
+        # Two polls still saw the old image, the third and fourth the new one
+        # (done needs two polls in a row); then the name-normalizing build.
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 3
+        assert no_sleep.await_count == 4
 
     async def test_build_timeout_bare_timeout_error(self, no_sleep):
         client, _transport, builds = self._timeout_client(
@@ -755,7 +764,7 @@ class TestDockerWrites:
         )
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 1
+        assert no_sleep.await_count == 2
 
     async def test_build_timeout_ignores_dsm_upgradable_flag(self, no_sleep):
         # DSM still reports a newer image in the registry; the rebuild from
@@ -772,7 +781,7 @@ class TestDockerWrites:
         )
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 1
+        assert no_sleep.await_count == 2
 
     async def test_build_timeout_waits_for_every_service(self, no_sleep):
         before = [self._ctr("web", "old"), self._ctr("db", "old")]
@@ -781,7 +790,7 @@ class TestDockerWrites:
         client, _transport, builds = self._timeout_client([half, half, done], before=before)
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 3
+        assert no_sleep.await_count == 4
 
     async def test_build_timeout_image_list_failure_is_not_done(self, no_sleep):
         calls = []
@@ -797,7 +806,7 @@ class TestDockerWrites:
         )
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 3
+        assert no_sleep.await_count == 4
 
     async def test_build_timeout_fails_when_the_rebuild_never_finishes(self, no_sleep):
         client, _transport, builds = self._timeout_client([[self._ctr("web", "old")]])
@@ -904,6 +913,25 @@ class TestDockerWrites:
             await client.update_project("pid-1")
         assert builds == ["build"]
 
+    async def test_build_timeout_orphan_of_a_removed_service_is_not_stuck(self, no_sleep):
+        # db left the compose file; DSM keeps its old container, exited. That
+        # container predates the build, so db counts as removed, not stuck.
+        before = [self._ctr("web", "old"), self._ctr("db", "old")]
+        client, _transport, builds = self._timeout_client(
+            [[self._ctr("web", "new"), self._ctr("db", "old", status="exited")]], before=before
+        )
+        await client.update_project("pid-1")
+        assert builds == ["build", "build"]
+        assert no_sleep.await_count == 60
+
+    async def test_build_timeout_crash_loop_seen_running_once_fails(self, no_sleep):
+        up = [self._ctr("web", "new")]
+        down = [self._ctr("web", "new", status="restarting")]
+        client, _transport, builds = self._timeout_client([up, down] * 30)
+        with pytest.raises(RuntimeError, match=r"did not start: web \(restarting\)"):
+            await client.update_project("pid-1")
+        assert builds == ["build"]
+
     async def test_build_timeout_missing_service_on_old_image_still_fails(self, no_sleep):
         before = [self._ctr("web", "old"), self._ctr("db", "old")]
         client, _transport, builds = self._timeout_client(
@@ -922,7 +950,7 @@ class TestDockerWrites:
         )
         await client.update_project("pid-1")
         assert builds == ["build", "build"]
-        assert no_sleep.await_count == 2
+        assert no_sleep.await_count == 3
 
     async def test_build_error_other_than_timeout_still_raises(self):
         client, _transport, builds = self._timeout_client(
