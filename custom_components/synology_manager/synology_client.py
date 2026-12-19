@@ -1352,18 +1352,18 @@ class SynologyClient:
         )
 
     async def update_container(self, container_name: str, image: str) -> None:
-        """Rebuild a container's compose project with the latest image on disk."""
+        """Rebuild a container with the image already on disk.
+
+        The integration does not pull images: a Task Scheduler task on the NAS
+        keeps them current (see the README).
+        """
         await self._wait_for_container_manager()
-        repo = image.split(":")[0] if ":" in image else image
-        tag = image.split(":")[-1] if ":" in image else "latest"
-
-        if not repo.startswith(("ghcr.io/", "lscr.io/")):
-            await self._pull_image(repo, tag)
-
         project_id = await self._find_project_for_container(container_name)
         if project_id:
             await self._build_project(project_id)
         else:
+            repo = image.split(":")[0] if ":" in image else image
+            tag = image.split(":")[-1] if ":" in image else "latest"
             await self._container_action("stop", container_name)
             await self._api.write(
                 "SYNO.Docker.Container",
@@ -1378,57 +1378,10 @@ class SynologyClient:
                 version=1,
             )
 
-    async def update_project(self, project_id: str, images: list[str]) -> None:
-        """Pull images that need it, then rebuild the compose project."""
+    async def update_project(self, project_id: str) -> None:
+        """Rebuild a compose project with the images already on disk."""
         await self._wait_for_container_manager()
-        for image in images:
-            repo = image.split(":")[0] if ":" in image else image
-            tag = image.split(":")[-1] if ":" in image else "latest"
-            if not repo.startswith(("ghcr.io/", "lscr.io/")):
-                await self._pull_image(repo, tag)
         await self._build_project(project_id)
-
-    async def _pull_image(self, repo: str, tag: str) -> None:
-        """Best-effort image pull via Synology API. Proceeds to rebuild even on failure."""
-        try:
-            result = await self._api.write(
-                "SYNO.Docker.Image",
-                "pull_start",
-                {"repository": repo, "tag": tag},
-                version=1,
-            )
-        except Exception as err:
-            _LOGGER.warning(
-                "pull_start failed for %s:%s (%s), rebuilding with the image already on disk",
-                repo,
-                tag,
-                _err_detail(err),
-            )
-            return
-
-        task_id = result.get("data", {}).get("task_id", "")
-        if not task_id:
-            return
-
-        for _ in range(300):
-            try:
-                status = await self._api.read(
-                    "SYNO.Docker.Image", "pull_status", {"task_id": task_id}, version=1
-                )
-                if status.get("data", {}).get("finished"):
-                    return
-            except Exception as err:
-                # WARNING here would fire every 2s for the whole poll window;
-                # the loop-exhaustion warning below is the visible signal.
-                _LOGGER.debug("pull_status poll failed for %s:%s: %s", repo, tag, _err_detail(err))
-            await asyncio.sleep(2)
-
-        _LOGGER.warning(
-            "Image pull for %s:%s did not report finished within timeout, "
-            "proceeding with rebuild anyway",
-            repo,
-            tag,
-        )
 
     async def _find_project_for_container(self, container_name: str) -> str | None:
         """Look up the compose project ID for a container."""

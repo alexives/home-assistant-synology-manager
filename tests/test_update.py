@@ -552,9 +552,7 @@ class TestProjectUpdateEntity:
 
         await entity.async_install(version=None, backup=None)
 
-        project_coordinator.client.update_project.assert_awaited_once_with(
-            "uuid-rallly-002", ["lukevella/rallly:3.12.1", "postgres:14.2"]
-        )
+        project_coordinator.client.update_project.assert_awaited_once_with("uuid-rallly-002")
 
     def test_managed_project_supports_install(self, project_coordinator):
         entity = SynologyProjectUpdateEntity(project_coordinator, "rallly")
